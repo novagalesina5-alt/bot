@@ -837,8 +837,7 @@ async def add_money_command(message: Message):
         if amount <= 0:
             raise ValueError
     except (ValueError, InvalidOperation):
-        await
-        message.answer("Некорректные данные.")
+        await message.answer("Некорректные данные.")
         return
 
     add_balance(uid, amount, "Ручное начисление администратора")
@@ -867,7 +866,6 @@ async def user_info(message: Message):
 
 
 # ================= КОМАНДЫ
-================
 
 @dp.message(Command("balance"))
 async def balance_command(message: Message):
@@ -893,7 +891,7 @@ async def ref_command(message: Message):
 async def submit_command(message: Message, state: FSMContext):
     await state.set_state(Submit.category)
     await message.answer("Выбери категорию:", reply_markup=category_keyboard())
-    @dp.message(Command("withdraw"))
+@dp.message(Command("withdraw"))
 async def withdraw_command(message: Message, state: FSMContext):
     current = balance(message.from_user.id)
     if current < MIN_WITHDRAW:
