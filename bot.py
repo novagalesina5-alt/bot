@@ -80,9 +80,16 @@ def main_menu():
 async def start(message: Message, command: CommandObject):
     ensure_user(message.from_user.id, message.from_user.username)
     await message.answer(
-        "Добро пожаловать! Здесь можно получать бонусы за приглашённых и выводить их в USDT.",
+        "🐣 Добро пожаловать! Здесь можно получать бонусы за приглашённых и выводить их в USDT 💸",
         reply_markup=main_menu(),
     )
+
+
+@router.message(F.sticker)
+async def sticker_reply(message: Message):
+    if message.from_user.id in ADMIN_IDS:
+        return await message.answer(f"file_id: {message.sticker.file_id}")
+    await message.answer_sticker(message.sticker.file_id)
 
 
 @router.callback_query(F.data == "ref")
@@ -98,7 +105,9 @@ async def show_ref(cb: CallbackQuery, bot: Bot):
         db.commit()
     invited = db.execute("SELECT COUNT(*) FROM joins WHERE referrer_id = ?", (cb.from_user.id,)).fetchone()[0]
     balance = get_user(cb.from_user.id)["balance"]
-    await cb.message.answer(f"Ваша ссылка в группу:\n{link}\n\nПриглашено: {invited}\nБаланс: {balance} USDT")
+    await cb.message.answer(
+        f"Ваша ссылка в группу:\n\"{link}\"\n\nПриглашено: {invited} 👥\nБаланс: {balance} USDT 💸"
+    )
     await cb.answer()
 
 
@@ -107,7 +116,7 @@ async def withdraw_start(cb: CallbackQuery, state: FSMContext):
     ensure_user(cb.from_user.id, cb.from_user.username)
     balance = Decimal(get_user(cb.from_user.id)["balance"])
     if balance < MIN_WITHDRAW:
-        await cb.message.answer(f"Минимальная сумма вывода: {MIN_WITHDRAW} USDT. Ваш баланс: {balance} USDT.")
+        await cb.message.answer(f"🐣 Минимальная сумма вывода: {MIN_WITHDRAW} USDT. Ваш баланс: {balance} USDT. 💸")
         return await cb.answer()
     await state.set_state(Withdraw.amount)
     await cb.message.answer(f"Укажите сумму в USDT (от {MIN_WITHDRAW} до {balance}):")
