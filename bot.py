@@ -742,4 +742,36 @@ async def reminder_worker(bot: Bot):
 
 # ================= НАЧИСЛЕНИЕ ДЕНЕГ =================
 
-@router.callback_
+@router.callback_query(F.data.startswith("video:pay:"))
+async def pay_video(cb: CallbackQuery, bot: Bot):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await cb.answer("Нет доступа", show_alert=True)
+
+    video_id = int(cb.data.split(":")[2])
+
+    row = db.execute(
+        "SELECT * FROM videos WHERE id = ?",
+        (video_id,)
+    ).fetchone()
+
+    if not row or row["status"] != "waiting_7_days":
+        return await cb.answer("Заявка уже обработана", show_alert=True)
+
+    rate = Decimal(row["rate"])
+
+    db.execute(
+        "UPDATE videos SET status = 'paid' WHERE id = ?",
+        (video_id,)
+    )
+    db.commit()
+
+    credit(row["user_id"], rate)
+
+    await bot.send_message(
+        row["user_id"],
+        f"✅ Ролик #{video_id} проверен!\n"
+        f"Начислено: {rate} USDT."
+    )
+
+    await cb.message.edit_reply_markup(reply_markup=None)
+    await cb.answer("Средства начислены")
