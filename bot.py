@@ -116,7 +116,7 @@ async def withdraw_start(cb: CallbackQuery, state: FSMContext):
     ensure_user(cb.from_user.id, cb.from_user.username)
     balance = Decimal(get_user(cb.from_user.id)["balance"])
     if balance < MIN_WITHDRAW:
-        await cb.message.answer(f"🐣 Минимальная сумма вывода: {MIN_WITHDRAW} USDT. Ваш баланс: {balance} USDT. 💸")
+        await cb.message.answer(f" Минимальная сумма вывода: {MIN_WITHDRAW} USDT. Ваш баланс: {balance} USDT. 💸")
         return await cb.answer()
     await state.set_state(Withdraw.amount)
     await cb.message.answer(f"Укажите сумму в USDT (от {MIN_WITHDRAW} до {balance}):")
