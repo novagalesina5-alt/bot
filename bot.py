@@ -740,6 +740,7 @@ async def reminder_worker(bot: Bot):
         await asyncio.sleep(60)
 
 
+
 # ================= НАЧИСЛЕНИЕ ДЕНЕГ =================
 
 @router.callback_query(F.data.startswith("video:pay:"))
@@ -755,23 +756,115 @@ async def pay_video(cb: CallbackQuery, bot: Bot):
     ).fetchone()
 
     if not row or row["status"] != "waiting_7_days":
-        return await cb.answer("Заявка уже обработана", show_alert=True)
+        return await cb.answer(
+            "Заявка уже обработана",
+            show_alert=True
+        )
 
     rate = Decimal(row["rate"])
 
-    db.execute(
-        "UPDATE videos SET status = 'paid' WHERE id = ?",
+    cur = db.execute(
+        """
+        UPDATE videos SET status = 'paid'
+        WHERE id = ? AND status = 'waiting_7_days'
+        """,
         (video_id,)
+    )
+
+    if cur.rowcount != 1:
+        db.rollback()
+        return await cb.answer("Заявка уже обработана", show_alert=True)
+
+    current = Decimal(
+        get_user(row["user_id"])["balance"]
+    )
+
+    db.execute(
+        "UPDATE users SET balance = ? WHERE tg_id = ?",
+        (str(current + rate), row["user_id"])
     )
     db.commit()
 
-    credit(row["user_id"], rate)
-
     await bot.send_message(
         row["user_id"],
-        f"✅ Ролик #{video_id} проверен!\n"
+        f"✅ Ролик #{video_id} проверен!\n\n"
         f"Начислено: {rate} USDT."
     )
 
     await cb.message.edit_reply_markup(reply_markup=None)
     await cb.answer("Средства начислены")
+
+
+# ================= ОТКАЗ В ВЫПЛАТЕ =================
+
+@router.callback_query(F.data.startswith("video:expire:"))
+async def expire_video(cb: CallbackQuery, bot: Bot):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await cb.answer("Нет доступа", show_alert=True)
+
+    video_id = int(cb.data.split(":")[2])
+
+    row = db.execute(
+        "SELECT * FROM videos WHERE id = ?",
+        (video_id,)
+    ).fetchone()
+
+    if not row or row["status"] != "waiting_7_days":
+        return await cb.answer(
+            "Заявка уже обработана",
+            show_alert=True
+        )
+
+    cur = db.execute(
+        """
+        UPDATE videos SET status = 'expired'
+        WHERE id = ? AND status = 'waiting_7_days'
+        """,
+        (video_id,)
+    )
+
+    if cur.rowcount != 1:
+        db.rollback()
+        return await cb.answer("Заявка уже обработана", show_alert=True)
+
+    db.commit()
+
+    await bot.send_message(
+        row["user_id"],
+        f"❌ Ролик #{video_id} не прошёл повторную проверку.\n"
+        "Выплата не начислена."
+    )
+
+    await cb.message.edit_reply_markup(reply_markup=None)
+    await cb.answer("Выплата отменена")
+
+
+# ================= ЗАПУСК БОТА =================
+
+async def main():
+    bot = Bot(token=BOT_TOKEN)
+
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+
+    reminder_task = asyncio.create_task(
+        reminder_worker(bot)
+    )
+
+    print("Бот запускается...")
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        reminder_task.cancel()
+
+        try:
+            await reminder_task
+        except asyncio.CancelledError:
+            pass
+
+        await bot.session.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    
