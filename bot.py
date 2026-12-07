@@ -122,6 +122,91 @@ class SubmitVideo(StatesGroup):
 class RejectVideo(StatesGroup):
     reason = State()
 
+# ================= УНИВЕРСАЛЬНАЯ ОТМЕНА =================
+
+def cancel_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text="❌ Отмена",
+        callback_data="global:cancel"
+    )
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "global:cancel")
+async def global_cancel(
+    cb: CallbackQuery,
+    state: FSMContext
+):
+    current_state = await state.get_state()
+
+    if not current_state:
+        return await cb.answer(
+            "Нет активного действия",
+            show_alert=True
+        )
+
+    await state.clear()
+
+    await cb.message.answer(
+        "❌ Действие отменено.",
+        reply_markup=main_menu()
+    )
+
+    await cb.answer("Отменено")
+
+
+# ================= КЛАВИАТУРЫ С ОТМЕНОЙ =================
+
+def category_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔐 VPN", callback_data="video:cat:vpn")
+    kb.button(text="🤖 ИИ-контент", callback_data="video:cat:ai")
+    kb.button(text="♻️ Перезаливы и нарезки", callback_data="video:cat:clips")
+    kb.button(text="❌ Отмена", callback_data="global:cancel")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def platform_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎵 TikTok", callback_data="video:platform:tiktok")
+    kb.button(text="▶️ YouTube Shorts", callback_data="video:platform:shorts")
+    kb.button(text="❌ Отмена", callback_data="global:cancel")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+# ================= ПРИМЕРЫ СООБЩЕНИЙ С ОТМЕНОЙ =================
+
+# При запросе ссылки или видео:
+#
+# await cb.message.answer(
+#     "Пришлите ссылку или видеофайл:",
+#     reply_markup=cancel_keyboard()
+# )
+#
+# При запросе суммы:
+#
+# await message.answer(
+#     "Введите сумму вывода:",
+#     reply_markup=cancel_keyboard()
+# )
+#
+# При запросе адреса:
+#
+# await message.answer(
+#     "Введите USDT-адрес:",
+#     reply_markup=cancel_keyboard()
+# )
+#
+# При запросе причины отклонения:
+#
+# await cb.message.answer(
+#     "Укажите причину отклонения:",
+#     reply_markup=cancel_keyboard()
+# )
+
 
 # ================= ПОЛЬЗОВАТЕЛИ =================
 
