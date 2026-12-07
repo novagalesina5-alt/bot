@@ -1,26 +1,40 @@
+
 import asyncio
 import os
 import secrets
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import CommandObject, CommandStart
+from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+
+# ================= НАСТРОЙКИ =================
+
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+ADMIN_IDS = {
+    int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()
+}
 GROUP_ID = int(os.environ["GROUP_ID"])
+
 REF_REWARD = Decimal(os.getenv("REF_REWARD", "2"))
 MIN_WITHDRAW = Decimal(os.getenv("MIN_WITHDRAW", "30"))
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
+
+router = Router()
+
+
+# ================= БАЗА ДАННЫХ =================
+
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users (
     tg_id INTEGER PRIMARY KEY,
@@ -29,6 +43,7 @@ CREATE TABLE IF NOT EXISTS users (
     referrer_id INTEGER,
     balance TEXT NOT NULL DEFAULT '0'
 );
+
 CREATE TABLE IF NOT EXISTS withdrawals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -36,213 +51,695 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     address TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending'
 );
-CREATE TABLE IF NOT EXISTS invites (link TEXT PRIMARY KEY, referrer_id INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS joins (user_id INTEGER PRIMARY KEY, referrer_id INTEGER NOT NULL);
+
+CREATE TABLE IF NOT EXISTS invites (
+    link TEXT PRIMARY KEY,
+    referrer_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS joins (
+    user_id INTEGER PRIMARY KEY,
+    referrer_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS videos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    category TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    rate TEXT NOT NULL,
+    video_url TEXT,
+    file_id TEXT,
+    media_type TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    submitted_at TEXT NOT NULL,
+    accepted_at TEXT,
+    reminder_sent INTEGER NOT NULL DEFAULT 0,
+    rejection_reason TEXT
+);
 """)
+db.commit()
 
-router = Router()
 
+# ================= СТАВКИ =================
+
+RATES = {
+    "vpn": {
+        "TikTok": Decimal("5"),
+        "YouTube Shorts": Decimal("2.5")
+    },
+    "ai": {
+        "TikTok": Decimal("3"),
+        "YouTube Shorts": Decimal("1.5")
+    },
+    "clips": {
+        "TikTok": Decimal("2"),
+        "YouTube Shorts": Decimal("1")
+    }
+}
+
+CATEGORIES = {
+    "vpn": "🔐 VPN",
+    "ai": "🤖 ИИ-контент",
+    "clips": "♻️ Перезаливы и нарезки"
+}
+
+
+# ================= СОСТОЯНИЯ =================
 
 class Withdraw(StatesGroup):
     amount = State()
     address = State()
 
 
+class SubmitVideo(StatesGroup):
+    category = State()
+    platform = State()
+    video = State()
+
+
+class RejectVideo(StatesGroup):
+    reason = State()
+
+
+# ================= ПОЛЬЗОВАТЕЛИ =================
+
 def get_user(tg_id: int):
-    return db.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,)).fetchone()
+    return db.execute(
+        "SELECT * FROM users WHERE tg_id = ?", (tg_id,)
+    ).fetchone()
 
 
 def ensure_user(tg_id: int, username: str | None):
     if not get_user(tg_id):
         db.execute(
             "INSERT INTO users (tg_id, username, ref_code) VALUES (?, ?, ?)",
-            (tg_id, username, secrets.token_urlsafe(6)),
+            (tg_id, username, secrets.token_urlsafe(6))
+        )
+        db.commit()
+    else:
+        db.execute(
+            "UPDATE users SET username = ? WHERE tg_id = ?",
+            (username, tg_id)
         )
         db.commit()
 
 
-def credit(tg_id: int, amount: Decimal) -> None:
+def credit(tg_id: int, amount: Decimal):
     ensure_user(tg_id, None)
     current = Decimal(get_user(tg_id)["balance"])
-    db.execute("UPDATE users SET balance = ? WHERE tg_id = ?", (str(current + amount), tg_id))
+
+    db.execute(
+        "UPDATE users SET balance = ? WHERE tg_id = ?",
+        (str(current + amount), tg_id)
+    )
     db.commit()
 
 
+# ================= КЛАВИАТУРЫ =================
+
 def main_menu():
     kb = InlineKeyboardBuilder()
+    kb.button(text="🎬 Сдать ролик на выплату", callback_data="submit_video")
+    kb.button(text="💰 Мой баланс", callback_data="balance")
     kb.button(text="🔗 Моя реферальная ссылка", callback_data="ref")
-    kb.button(text="💰 Вывести", callback_data="withdraw")
+    kb.button(text="💸 Вывести средства", callback_data="withdraw")
     kb.adjust(1)
     return kb.as_markup()
 
 
+def category_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔐 VPN", callback_data="video:cat:vpn")
+    kb.button(text="🤖 ИИ-контент", callback_data="video:cat:ai")
+    kb.button(text="♻️ Перезаливы и нарезки", callback_data="video:cat:clips")
+    kb.button(text="✖️ Отмена", callback_data="video:cancel")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def platform_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎵 TikTok", callback_data="video:platform:tiktok")
+    kb.button(text="▶️ YouTube Shorts", callback_data="video:platform:shorts")
+    kb.button(text="✖️ Отмена", callback_data="video:cancel")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def admin_video_keyboard(video_id: int, rate: Decimal):
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text=f"✅ Принять (+{rate})",
+        callback_data=f"video:accept:{video_id}"
+    )
+    kb.button(
+        text="❌ Отклонить",
+        callback_data=f"video:reject:{video_id}"
+    )
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+def final_check_keyboard(video_id: int):
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text="✅ Всё ок, начислить",
+        callback_data=f"video:pay:{video_id}"
+    )
+    kb.button(
+        text="❌ Удалён, не платить",
+        callback_data=f"video:expire:{video_id}"
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+# ================= СТАРТ =================
+
 @router.message(CommandStart())
-async def start(message: Message, command: CommandObject):
+async def start(message: Message, state: FSMContext):
+    await state.clear()
     ensure_user(message.from_user.id, message.from_user.username)
+
     await message.answer(
-        "🐣 Добро пожаловать! Здесь можно получать бонусы за приглашённых и выводить их в USDT 💸",
-        reply_markup=main_menu(),
+        "🐣 Добро пожаловать! Здесь можно подавать видео на выплату, "
+        "получать бонусы за приглашённых, выводить их в USDT 💸",
+        reply_markup=main_menu()
     )
 
 
 @router.message(F.sticker)
 async def sticker_reply(message: Message):
     if message.from_user.id in ADMIN_IDS:
-        return await message.answer(f"file_id: {message.sticker.file_id}")
+        return await message.answer(
+            f"file_id: {message.sticker.file_id}"
+        )
     await message.answer_sticker(message.sticker.file_id)
 
+
+# ================= БАЛАНС =================
+
+@router.callback_query(F.data == "balance")
+async def show_balance(cb: CallbackQuery):
+    ensure_user(cb.from_user.id, cb.from_user.username)
+    balance = get_user(cb.from_user.id)["balance"]
+
+    await cb.message.answer(
+        f"💰 Ваш баланс: {balance} USDT"
+    )
+    await cb.answer()
+
+
+# ================= РЕФЕРАЛЬНАЯ СИСТЕМА =================
 
 @router.callback_query(F.data == "ref")
 async def show_ref(cb: CallbackQuery, bot: Bot):
     ensure_user(cb.from_user.id, cb.from_user.username)
-    row = db.execute("SELECT link FROM invites WHERE referrer_id = ?", (cb.from_user.id,)).fetchone()
+
+    row = db.execute(
+        "SELECT link FROM invites WHERE referrer_id = ?",
+        (cb.from_user.id,)
+    ).fetchone()
+
     if row:
         link = row["link"]
     else:
-        obj = await bot.create_chat_invite_link(GROUP_ID, name=str(cb.from_user.id))
+        obj = await bot.create_chat_invite_link(
+            GROUP_ID,
+            name=str(cb.from_user.id)
+        )
         link = obj.invite_link
-        db.execute("INSERT INTO invites (link, referrer_id) VALUES (?, ?)", (link, cb.from_user.id))
+
+        db.execute(
+            "INSERT INTO invites (link, referrer_id) VALUES (?, ?)",
+            (link, cb.from_user.id)
+        )
         db.commit()
-    invited = db.execute("SELECT COUNT(*) FROM joins WHERE referrer_id = ?", (cb.from_user.id,)).fetchone()[0]
+
+    invited = db.execute(
+        "SELECT COUNT(*) FROM joins WHERE referrer_id = ?",
+        (cb.from_user.id,)
+    ).fetchone()[0]
+
     balance = get_user(cb.from_user.id)["balance"]
+
     await cb.message.answer(
-        f"Ваша ссылка в группу:\n\"{link}\"\n\nПриглашено: {invited} 👥\nБаланс: {balance} USDT 💸"
+        f"Ваша ссылка в группу:\n{link}\n\n"
+        f"Приглашено: {invited} 👥\n"
+        f"Баланс: {balance} USDT 💸"
     )
     await cb.answer()
 
 
-@router.callback_query(F.data == "withdraw")
-async def withdraw_start(cb: CallbackQuery, state: FSMContext):
-    ensure_user(cb.from_user.id, cb.from_user.username)
-    balance = Decimal(get_user(cb.from_user.id)["balance"])
-    if balance < MIN_WITHDRAW:
-        await cb.message.answer(f" Минимальная сумма вывода: {MIN_WITHDRAW} USDT. Ваш баланс: {balance} USDT. 💸")
-        return await cb.answer()
-    await state.set_state(Withdraw.amount)
-    await cb.message.answer(f"Укажите сумму в USDT (от {MIN_WITHDRAW} до {balance}):")
+# ================= ПОДАЧА ВИДЕО =================
+
+@router.callback_query(F.data == "submit_video")
+async def submit_start(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(SubmitVideo.category)
+
+    await cb.message.answer(
+        "🎬 Выберите категорию:\n\n"
+        "Ставка за 10 000 просмотров:",
+        reply_markup=category_keyboard()
+    )
     await cb.answer()
 
 
-@router.message(Withdraw.amount)
-async def withdraw_amount(message: Message, state: FSMContext):
-    try:
-        amount = Decimal(message.text.replace(",", "."))
-    except (InvalidOperation, AttributeError):
-        return await message.answer("Введите число, например 30")
-
-    balance = Decimal(get_user(message.from_user.id)["balance"])
-    if amount < MIN_WITHDRAW or amount > balance:
-        return await message.answer(f"Сумма должна быть от {MIN_WITHDRAW} до {balance} USDT. Попробуйте ещё раз.")
-    await state.update_data(amount=str(amount))
-    await state.set_state(Withdraw.address)
-    await message.answer("Укажите адрес кошелька USDT в сети TRC20:")
+@router.callback_query(F.data == "video:cancel")
+async def video_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cb.message.answer(
+        "Подача ролика отменена.",
+        reply_markup=main_menu()
+    )
+    await cb.answer()
 
 
-@router.message(Withdraw.address)
-async def withdraw_address(message: Message, state: FSMContext, bot: Bot):
-    address = (message.text or "").strip()
-    if not (address.startswith("T") and len(address) == 34):
-        return await message.answer("Адрес TRC20 начинается с буквы T и содержит 34 символа. Попробуйте ещё раз.")
+@router.callback_query(F.data.startswith("video:cat:"))
+async def choose_category(cb: CallbackQuery, state: FSMContext):
+    category = cb.data.split(":")[2]
+
+    if category not in CATEGORIES:
+        return await cb.answer("Ошибка категории", show_alert=True)
+
+    await state.update_data(category=category)
+    await state.set_state(SubmitVideo.platform)
+
+    await cb.message.answer(
+        f"Категория: {CATEGORIES[category]}\n\n"
+        "📱 Выберите платформу:",
+        reply_markup=platform_keyboard()
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("video:platform:"))
+async def choose_platform(cb: CallbackQuery, state: FSMContext):
+    platform_code = cb.data.split(":")[2]
+
+    if platform_code == "tiktok":
+        platform = "TikTok"
+    elif platform_code == "shorts":
+        platform = "YouTube Shorts"
+    else:
+        return await cb.answer("Ошибка платформы", show_alert=True)
 
     data = await state.get_data()
-    await state.clear()
-    amount = Decimal(data["amount"])
+    category = data.get("category")
 
-    credit(message.from_user.id, -amount)
+    if category not in RATES:
+        await state.clear()
+        return await cb.answer("Начните подачу заново", show_alert=True)
+
+    rate = RATES[category][platform]
+
+    await state.update_data(
+        platform=platform,
+        rate=str(rate)
+    )
+    await state.set_state(SubmitVideo.video)
+
+    rules = (
+        f"Категория: {CATEGORIES[category]}\n"
+        f"Платформа: {platform}\n"
+        f"Ставка: {rate} USDT за 10 000 просмотров.\n\n"
+        "📋 Общие критерии:\n"
+        "• Ролик опубликован публично и открывается по ссылке "
+        "(или загружен файлом сюда).\n"
+        "• Длительность от 15 секунд.\n"
+        "• Ролик не удалён и не скрыт минимум 7 дней после публикации.\n"
+        "• Без чужих водяных знаков.\n"
+        "• Один и тот же ролик не принимается дважды.\n"
+    )
+
+    if category == "vpn":
+        rules += (
+            "\n🔐 Для VPN:\n"
+            "• В ролике или описании названо или показано наше VPN-приложение.\n"
+            "• Есть ссылка или реферальный код в описании.\n"
+            "• Без ложных обещаний вроде «обходит всё» или "
+            "«100% анонимность».\n"
+        )
+
+    rules += "\nПришлите ролик видеофайлом или ссылкой:"
+
+    await cb.message.answer(rules)
+    await cb.answer()
+
+
+# ================= ПОЛУЧЕНИЕ ССЫЛКИ =================
+
+@router.message(SubmitVideo.video, F.text)
+async def receive_video_link(message: Message, state: FSMContext, bot: Bot):
+    url = (message.text or "").strip()
+
+    if not url.startswith(("https://", "http://")):
+        return await message.answer(
+            "Отправьте корректную ссылку, начинающуюся с https://"
+        )
+
+    data = await state.get_data()
+
+    duplicate = db.execute(
+        "SELECT id FROM videos WHERE video_url = ?",
+        (url,)
+    ).fetchone()
+
+    if duplicate:
+        return await message.answer(
+            "❌ Этот ролик уже отправлялся на проверку."
+        )
+
+    await save_video(
+        message,
+        state,
+        bot,
+        data,
+        video_url=url
+    )
+
+
+# ================= ПОЛУЧЕНИЕ ВИДЕОФАЙЛА =================
+
+@router.message(SubmitVideo.video, F.video | F.document)
+async def receive_video_file(message: Message, state: FSMContext, bot: Bot):
+    if message.video:
+        file_id = message.video.file_id
+        media_type = "video"
+
+        if message.video.duration < 15:
+            return await message.answer(
+                "❌ Длительность видео должна быть не менее 15 секунд."
+            )
+
+    elif message.document:
+        if not (message.document.mime_type or "").startswith("video/"):
+            return await message.answer(
+                "Отправьте именно видеофайл."
+            )
+
+        file_id = message.document.file_id
+        media_type = "document"
+
+    else:
+        return
+
+    duplicate = db.execute(
+        "SELECT id FROM videos WHERE file_id = ?",
+        (file_id,)
+    ).fetchone()
+
+    if duplicate:
+        return await message.answer(
+            "❌ Этот ролик уже отправлялся на проверку."
+        )
+
+    data = await state.get_data()
+
+    await save_video(
+        message,
+        state,
+        bot,
+        data,
+        file_id=file_id,
+        media_type=media_type
+    )
+
+
+# ================= СОХРАНЕНИЕ ЗАЯВКИ =================
+
+async def save_video(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    data: dict,
+    video_url=None,
+    file_id=None,
+    media_type=None
+):
+    category = data["category"]
+    platform = data["platform"]
+    rate = Decimal(data["rate"])
+
     cur = db.execute(
-        "INSERT INTO withdrawals (user_id, amount, address) VALUES (?, ?, ?)",
-        (message.from_user.id, str(amount), address),
+        """
+        INSERT INTO videos (
+            user_id, username, category, platform, rate,
+            video_url, file_id, media_type, status, submitted_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """,
+        (
+            message.from_user.id,
+            message.from_user.username,
+            category,
+            platform,
+            str(rate),
+            video_url,
+            file_id,
+            media_type,
+            datetime.now(timezone.utc).isoformat()
+        )
     )
     db.commit()
-    wid = cur.lastrowid
 
-    kb = InlineKeyboardBuilder()
-    kb.button(text="✅ Выплачено", callback_data=f"wd:ok:{wid}")
-    kb.button(text="❌ Отклонить", callback_data=f"wd:no:{wid}")
-    kb.adjust(2)
-    username = message.from_user.username or str(message.from_user.id)
+    video_id = cur.lastrowid
+
+    await state.clear()
+
+    await message.answer(
+        f"🎬 Ролик #{video_id} отправлен на проверку ✅",
+        reply_markup=main_menu()
+    )
+
+    username = message.from_user.username or "Без username"
+
+    admin_text = (
+        f"🎬 Ролик #{video_id}\n"
+        f"Категория: {CATEGORIES[category]}\n"
+        f"Платформа: {platform}\n"
+        f"Ставка: {rate} USDT за 10 000 просмотров.\n"
+        f"От: @{username} (ID {message.from_user.id})\n"
+    )
+
+    if video_url:
+        admin_text += f"Ссылка: {video_url}\n"
+
+    admin_text += (
+        "\nПроверьте соответствие критериям, "
+        "длительность и отсутствие повторной отправки."
+    )
+
     for admin_id in ADMIN_IDS:
-        await bot.send_message(
-            admin_id,
-            f"Заявка на вывод #{wid}\nПользователь: @{username} ({message.from_user.id})\n"
-            f"Сумма: {amount} USDT\nАдрес TRC20: {address}",
-            reply_markup=kb.as_markup(),
-        )
-    await message.answer("Заявка отправлена. Ожидайте решения администратора.")
+        try:
+            if file_id:
+                if media_type == "video":
+                    await bot.send_video(
+                        admin_id,
+                        file_id,
+                        caption=admin_text,
+                        reply_markup=admin_video_keyboard(video_id, rate)
+                    )
+                else:
+                    await bot.send_document(
+                        admin_id,
+                        file_id,
+                        caption=admin_text,
+                        reply_markup=admin_video_keyboard(video_id, rate)
+                    )
+            else:
+                await bot.send_message(
+                    admin_id,
+                    admin_text,
+                    reply_markup=admin_video_keyboard(video_id, rate)
+                )
+        except Exception as e:
+            print(f"Ошибка отправки админу {admin_id}: {e}")
 
 
-@router.callback_query(F.data.startswith("wd:"))
-async def withdraw_decide(cb: CallbackQuery, bot: Bot):
+# ================= РЕШЕНИЕ АДМИНИСТРАТОРА =================
+
+@router.callback_query(F.data.startswith("video:accept:"))
+async def accept_video(cb: CallbackQuery, bot: Bot):
     if cb.from_user.id not in ADMIN_IDS:
         return await cb.answer("Нет доступа", show_alert=True)
 
-    _, action, wid = cb.data.split(":")
-    row = db.execute("SELECT * FROM withdrawals WHERE id = ?", (wid,)).fetchone()
+    video_id = int(cb.data.split(":")[2])
+
+    row = db.execute(
+        "SELECT * FROM videos WHERE id = ?",
+        (video_id,)
+    ).fetchone()
+
     if not row or row["status"] != "pending":
-        return await cb.answer("Заявка уже обработана", show_alert=True)
+        return await cb.answer(
+            "Заявка уже обработана",
+            show_alert=True
+        )
 
-    if action == "ok":
-        status, user_text, admin_text = "paid", "Выплата отправлена ✅", "✅ Выплачено"
-    else:
-        status = "rejected"
-        user_text, admin_text = "Заявка отклонена, сумма возвращена на баланс ❌", "❌ Отклонено"
-        credit(row["user_id"], Decimal(row["amount"]))
+    accepted_at = datetime.now(timezone.utc).isoformat()
 
-    db.execute("UPDATE withdrawals SET status = ? WHERE id = ?", (status, wid))
+    db.execute(
+        """
+        UPDATE videos
+        SET status = 'waiting_7_days', accepted_at = ?
+        WHERE id = ? AND status = 'pending'
+        """,
+        (accepted_at, video_id)
+    )
     db.commit()
 
-    await cb.message.edit_text(f"{cb.message.text}\n\nРешение: {admin_text}")
-    try:
-        await bot.send_message(row["user_id"], f"Заявка #{wid} на {row['amount']} USDT: {user_text}")
-    except Exception:
-        pass
+    rate = Decimal(row["rate"])
+
+    await bot.send_message(
+        row["user_id"],
+        f"Ролик #{video_id} принят ✅\n\n"
+        f"💰 Ставка: {rate} USDT за 10 000 просмотров.\n\n"
+        "Средства будут начислены через 7 дней, "
+        "если ролик останется опубликованным."
+    )
+
+    await cb.message.edit_reply_markup(reply_markup=None)
+    await cb.answer("Ролик принят")
+
+
+@router.callback_query(F.data.startswith("video:reject:"))
+async def reject_video(cb: CallbackQuery, state: FSMContext):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await cb.answer("Нет доступа", show_alert=True)
+
+    video_id = int(cb.data.split(":")[2])
+
+    row = db.execute(
+        "SELECT * FROM videos WHERE id = ?",
+        (video_id,)
+    ).fetchone()
+
+    if not row or row["status"] != "pending":
+        return await cb.answer(
+            "Заявка уже обработана",
+            show_alert=True
+        )
+
+    await state.clear()
+    await state.update_data(video_id=video_id)
+    await state.set_state(RejectVideo.reason)
+
+    await cb.message.answer(
+        f"Укажите причину отклонения ролика #{video_id}:"
+    )
     await cb.answer()
 
 
-@router.chat_member()
-async def on_join(event: ChatMemberUpdated, bot: Bot):
-    if event.chat.id != GROUP_ID:
+@router.message(RejectVideo.reason, F.text)
+async def reject_reason(message: Message, state: FSMContext, bot: Bot):
+    if message.from_user.id not in ADMIN_IDS:
         return
-    user_id = event.new_chat_member.user.id
-    old_s, new_s = event.old_chat_member.status, event.new_chat_member.status
 
-    if old_s in ("left", "kicked") and new_s == "member" and event.invite_link:
-        row = db.execute("SELECT referrer_id FROM invites WHERE link = ?", (event.invite_link.invite_link,)).fetchone()
-        if not row or row["referrer_id"] == user_id:
-            return
-        if db.execute("SELECT 1 FROM joins WHERE user_id = ?", (user_id,)).fetchone():
-            return
-        db.execute("INSERT INTO joins (user_id, referrer_id) VALUES (?, ?)", (user_id, row["referrer_id"]))
-        db.commit()
-        credit(row["referrer_id"], REF_REWARD)
-        target = row["referrer_id"]
-        text = f"🎉 По вашей ссылке вступил новый участник! Начислено {REF_REWARD} USDT."
+    reason = message.text.strip()
 
-    elif old_s == "member" and new_s in ("left", "kicked"):
-        row = db.execute("SELECT referrer_id FROM joins WHERE user_id = ?", (user_id,)).fetchone()
-        if not row:
-            return
-        db.execute("DELETE FROM joins WHERE user_id = ?", (user_id,))
-        db.commit()
-        credit(row["referrer_id"], -REF_REWARD)
-        target = row["referrer_id"]
-        text = f"⚠️ Участник вышел из группы. Списано {REF_REWARD} USDT."
+    if not reason:
+        return await message.answer("Укажите причину.")
 
-    else:
-        return
+    data = await state.get_data()
+    video_id = data["video_id"]
+
+    row = db.execute(
+        "SELECT * FROM videos WHERE id = ?",
+        (video_id,)
+    ).fetchone()
+
+    if not row or row["status"] != "pending":
+        await state.clear()
+        return await message.answer("Заявка уже обработана.")
+
+    db.execute(
+        """
+        UPDATE videos
+        SET status = 'rejected', rejection_reason = ?
+        WHERE id = ? AND status = 'pending'
+        """,
+        (reason, video_id)
+    )
+    db.commit()
+
+    await state.clear()
 
     try:
-        await bot.send_message(target, text)
+        await bot.send_message(
+            row["user_id"],
+            f"Ролик #{video_id} не прошёл проверку ❌\n\n"
+            f"Причина: {reason}\n\n"
+            "Исправьте и сдайте снова."
+        )
     except Exception:
         pass
 
-
-async def main():
-    bot = Bot(BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-    await dp.start_polling(bot, allowed_updates=["message", "callback_query", "chat_member"])
+    await message.answer(
+        f"Ролик #{video_id} отклонён ❌"
+    )
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+# ================= НАПОМИНАНИЕ ЧЕРЕЗ 7 ДНЕЙ =================
+
+async def reminder_worker(bot: Bot):
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+
+            rows = db.execute(
+                """
+                SELECT * FROM videos
+                WHERE status = 'waiting_7_days'
+                AND reminder_sent = 0
+                """
+            ).fetchall()
+
+            for row in rows:
+                accepted_at = datetime.fromisoformat(row["accepted_at"])
+
+                if now - accepted_at < timedelta(days=7):
+                    continue
+
+                rate = Decimal(row["rate"])
+
+                keyboard = final_check_keyboard(row["id"])
+
+                sent = False
+
+                for admin_id in ADMIN_IDS:
+                    try:
+                        await bot.send_message(
+                            admin_id,
+                            f"⏰ Ролик #{row['id']}\n\n"
+                            "Прошло 7 дней после принятия.\n"
+                            "Проверьте, что ролик не удалён и "
+                            "остаётся публичным.\n\n"
+                            f"Категория: {CATEGORIES[row['category']]}\n"
+                            f"Платформа: {row['platform']}\n"
+                            f"Ставка: {rate} USDT.",
+                            reply_markup=keyboard
+                        )
+                        sent = True
+                    except Exception as e:
+                        print(f"Ошибка напоминания: {e}")
+
+                if sent:
+                    db.execute(
+                        "UPDATE videos SET reminder_sent = 1 WHERE id = ?",
+                        (row["id"],)
+                    )
+                    db.commit()
+
+        except Exception as e:
+            print(f"Ошибка reminder_worker: {e}")
+
+        await asyncio.sleep(60)
+
+
+# ================= НАЧИСЛЕНИЕ ДЕНЕГ =================
+
+@router.callback_
