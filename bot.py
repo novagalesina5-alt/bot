@@ -2,65 +2,65 @@
 import asyncio
 import os
 import sqlite3
-import re
 import html
+import re
 
-from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    Message, CallbackQuery,
-    InlineKeyboardMarkup, InlineKeyboardButton,
-    ReplyKeyboardMarkup, KeyboardButton,
-    BotCommand, ChatMemberUpdated
+    Message,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    BotCommand,
 )
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import StatesGroup, State
 
 
-# ============== НАСТРОЙКИ ==============
+# ================= НАСТРОЙКИ =================
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
 ADMIN_ID = 9191856085
 GROUP_ID = "@lollypopvpn"
+
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 MIN_VIEWS = 10000
-MIN_WITHDRAW = Decimal("30")
+MIN_WITHDRAW = Decimal("30.00")
 
 RATES = {
-    "vpn": Decimal("5"),
-    "ai": Decimal("3"),
-    "clips": Decimal("2")
+    "vpn": Decimal("5.00"),
+    "ai": Decimal("3.00"),
+    "clips": Decimal("2.00"),
 }
 
-NAMES = {
+CATEGORY_NAMES = {
     "vpn": "VPN",
     "ai": "ИИ-контент",
-    "clips": "Нарезки"
+    "clips": "Нарезки",
 }
-
-
-# ============== БОТ ==============
 
 bot = Bot(
     token=TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML)
 )
 
-dp = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher()
 
 
-# ============== СОСТОЯНИЯ ==============
+# ================= СОСТОЯНИЯ =================
 
 class ApplicationState(StatesGroup):
     url = State()
     views = State()
+    proof = State()
 
 
 class ReviewState(StatesGroup):
@@ -72,7 +72,7 @@ class WithdrawState(StatesGroup):
     details = State()
 
 
-# ============== БАЗА ДАННЫХ ==============
+# ================= БАЗА ДАННЫХ =================
 
 def db():
     con = sqlite3.connect(DB_PATH)
@@ -81,13 +81,18 @@ def db():
 
 
 def init_db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+
     with db() as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                username TEXT,
+                username TEXT DEFAULT '',
+                full_name TEXT DEFAULT '',
                 balance TEXT DEFAULT '0',
-                paid TEXT DEFAULT '0'
+                paid TEXT DEFAULT '0',
+                referrer INTEGER DEFAULT NULL,
+                created_at TEXT DEFAULT ''
             )
         """)
 
@@ -101,7 +106,9 @@ def init_db():
                 status TEXT DEFAULT 'pending',
                 reward TEXT DEFAULT '0',
                 comment TEXT DEFAULT '',
-                created_at TEXT
+                proof_file_id TEXT DEFAULT '',
+                proof_type TEXT DEFAULT '',
+                created_at TEXT DEFAULT ''
             )
         """)
 
@@ -111,7 +118,8 @@ def init_db():
                 user_id INTEGER NOT NULL,
                 amount TEXT NOT NULL,
                 details TEXT NOT NULL,
-                status TEXT DEFAULT 'pending'
+                status TEXT DEFAULT 'pending',
+                created_at TEXT DEFAULT ''
             )
         """)
 
@@ -120,8 +128,8 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 amount TEXT NOT NULL,
-                description TEXT,
-                created_at TEXT
+                description TEXT DEFAULT '',
+                created_at TEXT DEFAULT ''
             )
         """)
 
@@ -140,69 +148,104 @@ def init_db():
         """)
 
 
-# ============== ПОЛЬЗОВАТЕЛИ И БАЛАНС ==============
+# ================= ПОЛЬЗОВАТЕЛИ =================
 
-def register_user(user):
+def register_user(user, referrer=None):
+    uid = user.id
+
     with db() as con:
+        existing = con.execute(
+            "SELECT user_id FROM users WHERE user_id = ?",
+            (uid,)
+        ).fetchone()
+
+        if existing:
+            con.execute("""
+                UPDATE users
+                SET username = ?, full_name = ?
+                WHERE user_id = ?
+            """, (
+                user.username or "",
+                user.full_name or "",
+                uid
+            ))
+            return
+
+        if referrer == uid:
+            referrer = None
+
         con.execute("""
-            INSERT OR IGNORE INTO users
-            (user_id, username, balance, paid)
-            VALUES (?, ?, '0', '0')
-        """, (user.id, user.username))
+            INSERT INTO users (
+                user_id, username, full_name,
+                balance, paid, referrer, created_at
+            )
+            VALUES (?, ?, ?, '0', '0', ?, ?)
+        """, (
+            uid,
+            user.username or "",
+            user.full_name or "",
+            referrer,
+            datetime.now(timezone.utc).isoformat()
+        ))
 
-        con.execute(
-            "UPDATE users SET username=? WHERE user_id=?",
-            (user.username, user.id)
-        )
+        if referrer:
+            con.execute("""
+                INSERT OR IGNORE INTO referral_joins
+                (joined_user_id, referrer_id)
+                VALUES (?, ?)
+            """, (uid, referrer))
 
 
-def get_balance(user_id):
+def get_user(uid):
     with db() as con:
-        row = con.execute(
-            "SELECT balance FROM users WHERE user_id=?",
-            (user_id,)
+        return con.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (uid,)
         ).fetchone()
 
-    if not row:
+
+def get_balance(uid):
+    user = get_user(uid)
+    if not user:
         return Decimal("0")
+    return Decimal(user["balance"])
 
-    return Decimal(row["balance"] or "0")
 
-
-def get_paid(user_id):
-    with db() as con:
-        row = con.execute(
-            "SELECT paid FROM users WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
-
-    if not row:
+def get_paid(uid):
+    user = get_user(uid)
+    if not user:
         return Decimal("0")
-
-    return Decimal(row["paid"] or "0")
-
-
-def fmt(amount):
-    return f"${Decimal(str(amount)):.2f}"
+    return Decimal(user["paid"])
 
 
-def add_money(user_id, amount, description):
+def money(value):
+    return f"${Decimal(str(value)):,.2f}"
+
+
+def user_money_text(uid):
+    return (
+        f"💰 Баланс: <b>{money(get_balance(uid))}</b>\n"
+        f"💸 Выплачено: <b>{money(get_paid(uid))}</b>"
+    )
+
+
+def add_money(uid, amount, description):
     amount = Decimal(str(amount))
 
     with db() as con:
         user = con.execute(
-            "SELECT balance FROM users WHERE user_id=?",
-            (user_id,)
+            "SELECT balance FROM users WHERE user_id = ?",
+            (uid,)
         ).fetchone()
 
         if not user:
             return None
 
-        new_balance = Decimal(user["balance"] or "0") + amount
+        new_balance = Decimal(user["balance"]) + amount
 
         con.execute(
-            "UPDATE users SET balance=? WHERE user_id=?",
-            (str(new_balance), user_id)
+            "UPDATE users SET balance = ? WHERE user_id = ?",
+            (str(new_balance), uid)
         )
 
         con.execute("""
@@ -210,58 +253,80 @@ def add_money(user_id, amount, description):
             (user_id, amount, description, created_at)
             VALUES (?, ?, ?, ?)
         """, (
-            user_id, str(amount), description,
-            datetime.now().isoformat()
+            uid,
+            str(amount),
+            description,
+            datetime.now(timezone.utc).isoformat()
         ))
 
-    return new_balance
+        return new_balance
 
 
-def user_money_text(user_id):
-    return (
-        f"💰 Баланс: {fmt(get_balance(user_id))}\n"
-        f"💸 Выплачено: {fmt(get_paid(user_id))}"
-    )
+# ================= СТАТИСТИКА =================
+
+def application_stats(uid):
+    with db() as con:
+        rows = con.execute("""
+            SELECT status, COUNT(*) AS total
+            FROM applications
+            WHERE user_id = ?
+            GROUP BY status
+        """, (uid,)).fetchall()
+
+    stats = {row["status"]: row["total"] for row in rows}
+
+    return {
+        "total": sum(stats.values()),
+        "pending": stats.get("pending", 0),
+        "reviewing": stats.get("reviewing", 0),
+        "rejected": stats.get("rejected", 0),
+        "approved": stats.get("approved", 0),
+    }
 
 
-# ============== КЛАВИАТУРЫ ==============
-
-def main_keyboard():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(text="📤 Подать заявку"),
-                KeyboardButton(text="💰 Баланс")
-            ],
-            [
-                KeyboardButton(text="💸 Вывести деньги"),
-                KeyboardButton(text="🔗 Реферальная ссылка")
-            ]
-        ],
-        resize_keyboard=True
-    )
-
+# ================= КЛАВИАТУРЫ =================
 
 def main_inline_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="📤 Подать заявку",
-                callback_data="menu_submit"
-            ),
-            InlineKeyboardButton(
-                text="💰 Баланс",
+                text="💰 Мой баланс",
                 callback_data="menu_balance"
             )
         ],
         [
             InlineKeyboardButton(
-                text="💸 Вывести деньги",
-                callback_data="menu_withdraw"
-            ),
+                text="📤 Подать заявку",
+                callback_data="menu_submit"
+            )
+        ],
+        [
             InlineKeyboardButton(
-                text="🔗 Рефералы",
+                text="📊 Мои заявки",
+                callback_data="menu_applications"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔗 Реферальная ссылка",
                 callback_data="menu_ref"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="💸 Вывод средств",
+                callback_data="menu_withdraw"
+            )
+        ]
+    ])
+
+
+def back_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="menu_home"
             )
         ]
     ])
@@ -271,20 +336,26 @@ def categories_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="VPN",
+                text="📱 VPN — $5 / 10 000",
                 callback_data="category_vpn"
             )
         ],
         [
             InlineKeyboardButton(
-                text="ИИ-контент",
+                text="🤖 ИИ — $3 / 10 000",
                 callback_data="category_ai"
             )
         ],
         [
             InlineKeyboardButton(
-                text="Нарезки",
+                text="🎬 Нарезки — $2 / 10 000",
                 callback_data="category_clips"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="menu_home"
             )
         ]
     ])
@@ -294,7 +365,7 @@ def application_keyboard(app_id):
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="✅ Принять",
+                text="✅ Одобрить",
                 callback_data=f"accept_{app_id}"
             ),
             InlineKeyboardButton(
@@ -319,73 +390,179 @@ def withdrawal_keyboard(withdrawal_id):
         ]
     ])
 
-    
-# ============== ГЛАВНОЕ МЕНЮ ==============
 
-@dp.message(CommandStart())
-async def start(message: Message):
-    register_user(message.from_user)
-    uid = message.from_user.id
+def admin_only(uid):
+    return uid == ADMIN_ID
 
-    with db() as con:
-        total = con.execute(
-            "SELECT COUNT(*) FROM applications WHERE user_id=?",
-            (uid,)
-        ).fetchone()[0]
 
-        pending = con.execute(
-            "SELECT COUNT(*) FROM applications WHERE user_id=? AND status='pending'",
-            (uid,)
-        ).fetchone()[0]
+# ================= ВСПОМОГАТЕЛЬНОЕ =================
 
-        reviewing = con.execute(
-            "SELECT COUNT(*) FROM applications WHERE user_id=? AND status='reviewing'",
-            (uid,)
-        ).fetchone()[0]
+def valid_url(value):
+    return bool(re.match(r"^https?://\S+$", value.strip(), re.I))
 
-        rejected = con.execute(
-            "SELECT COUNT(*) FROM applications WHERE user_id=? AND status='rejected'",
-            (uid,)
-        ).fetchone()[0]
 
-        approved = con.execute(
-            "SELECT COUNT(*) FROM applications WHERE user_id=? AND status='approved'",
-            (uid,)
-        ).fetchone()[0]
+def format_date(value):
+    return value.replace("T", " ")[:16] if value else "—"
+        
+# ================= ГЛАВНОЕ МЕНЮ =================
 
-    text = (
+def dashboard_text(uid):
+    stats = application_stats(uid)
+
+    return (
         "👋 Добро пожаловать в Lollypop VPN!\n\n"
         f"{user_money_text(uid)}\n\n"
-        f"📊 Всего заявок: {total}\n"
-        f"🕓 На рассмотрении: {reviewing}\n"
-        f"⏳ Ждут проверки: {pending}\n"
-        f"❌ Отклонено: {rejected}\n"
-        f"✅ Оплачено: {approved}"
+        f"📊 Всего заявок: {stats['total']}\n"
+        f"🕓 На рассмотрении: {stats['reviewing']}\n"
+        f"⏳ Ждут проверки: {stats['pending']}\n"
+        f"❌ Отклонено: {stats['rejected']}\n"
+        f"✅ Оплачено: {stats['approved']}"
     )
 
+
+@dp.message(CommandStart())
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+
+    referrer = None
+    args = (message.text or "").split(maxsplit=1)
+
+    if len(args) > 1 and args[1].startswith("ref_"):
+        try:
+            referrer = int(args[1][4:])
+        except ValueError:
+            referrer = None
+
+    register_user(message.from_user, referrer)
+
     await message.answer(
-        text,
+        dashboard_text(message.from_user.id),
         reply_markup=main_inline_keyboard()
     )
 
-    # Показываем обычную клавиатуру без пояснительной надписи
-    await message.answer(
-        "🍭",
-        reply_markup=main_keyboard()
+
+@dp.callback_query(F.data == "menu_home")
+async def menu_home(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    register_user(call.from_user)
+
+    await call.message.edit_text(
+        dashboard_text(call.from_user.id),
+        reply_markup=main_inline_keyboard()
+    )
+    await call.answer()
+
+
+# ================= БАЛАНС =================
+
+@dp.callback_query(F.data == "menu_balance")
+async def menu_balance(call: CallbackQuery):
+    uid = call.from_user.id
+    register_user(call.from_user)
+
+    with db() as con:
+        transactions = con.execute("""
+            SELECT amount, description, created_at
+            FROM transactions
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 10
+        """, (uid,)).fetchall()
+
+    text = (
+        "💰 <b>МОЙ БАЛАНС</b>\n\n"
+        f"{user_money_text(uid)}\n\n"
+        "📜 <b>Последние операции:</b>\n"
     )
 
+    if transactions:
+        for item in transactions:
+            amount = Decimal(item["amount"])
+            sign = "+" if amount >= 0 else ""
+            text += (
+                f"\n{sign}{money(amount)} — "
+                f"{html.escape(item['description'])}\n"
+                f"<i>{format_date(item['created_at'])}</i>\n"
+            )
+    else:
+        text += "\nПока операций нет."
 
-# ============== РЕФЕРАЛЬНЫЕ ССЫЛКИ ==============
+    await call.message.edit_text(
+        text,
+        reply_markup=back_keyboard()
+    )
+    await call.answer()
+
+
+# ================= МОИ ЗАЯВКИ =================
+
+@dp.callback_query(F.data == "menu_applications")
+async def menu_applications(call: CallbackQuery):
+    uid = call.from_user.id
+    register_user(call.from_user)
+
+    with db() as con:
+        applications = con.execute("""
+            SELECT *
+            FROM applications
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 15
+        """, (uid,)).fetchall()
+
+    stats = application_stats(uid)
+
+    text = (
+        "📊 <b>МОИ ЗАЯВКИ</b>\n\n"
+        f"{user_money_text(uid)}\n\n"
+        f"Всего: {stats['total']}\n"
+        f"🕓 На рассмотрении: {stats['reviewing']}\n"
+        f"⏳ Ждут проверки: {stats['pending']}\n"
+        f"❌ Отклонено: {stats['rejected']}\n"
+        f"✅ Оплачено: {stats['approved']}\n\n"
+        "<b>Последние заявки:</b>\n"
+    )
+
+    status_names = {
+        "pending": "⏳ Ждёт проверки",
+        "reviewing": "🕓 На рассмотрении",
+        "approved": "✅ Оплачена",
+        "rejected": "❌ Отклонена"
+    }
+
+    if applications:
+        for app in applications:
+            text += (
+                f"\n<b>Заявка #{app['id']}</b>\n"
+                f"Категория: {CATEGORY_NAMES.get(app['category'], app['category'])}\n"
+                f"Просмотры: {app['views']:,}\n"
+                f"Статус: {status_names.get(app['status'], app['status'])}\n"
+                f"Начисление: {money(app['reward'])}\n"
+            )
+
+            if app["comment"]:
+                text += f"Комментарий: {html.escape(app['comment'])}\n"
+    else:
+        text += "\nУ тебя пока нет заявок."
+
+    await call.message.edit_text(
+        text,
+        reply_markup=back_keyboard()
+    )
+    await call.answer()
+
+
+# ================= РЕФЕРАЛЬНАЯ СИСТЕМА =================
 
 async def get_ref_link(user_id):
     with db() as con:
-        row = con.execute(
-            "SELECT link FROM referral_links WHERE owner_id=?",
-            (user_id,)
-        ).fetchone()
+        old = con.execute("""
+            SELECT link FROM referral_links
+            WHERE owner_id = ?
+        """, (user_id,)).fetchone()
 
-    if row:
-        return row["link"]
+    if old:
+        return old["link"]
 
     invite = await bot.create_chat_invite_link(
         chat_id=GROUP_ID,
@@ -394,58 +571,59 @@ async def get_ref_link(user_id):
     )
 
     with db() as con:
-        con.execute(
-            "INSERT INTO referral_links(link, owner_id) VALUES (?, ?)",
-            (invite.invite_link, user_id)
-        )
+        con.execute("""
+            INSERT OR REPLACE INTO referral_links
+            (link, owner_id)
+            VALUES (?, ?)
+        """, (invite.invite_link, user_id))
 
     return invite.invite_link
 
 
-async def send_referral_info(message, user_id):
-    try:
-        link = await get_ref_link(user_id)
-    except Exception as e:
-        await message.answer(
-            "Не удалось создать ссылку.\n"
-            "Проверь, что бот является администратором группы "
-            "и имеет право приглашать участников.\n"
-            f"Ошибка: {html.escape(str(e)[:200])}"
-        )
-        return
+async def referral_text(user_id):
+    link = await get_ref_link(user_id)
 
     with db() as con:
-        count = con.execute(
-            "SELECT COUNT(*) FROM referral_joins WHERE referrer_id=?",
-            (user_id,)
-        ).fetchone()[0]
+        count = con.execute("""
+            SELECT COUNT(*) AS total
+            FROM referral_joins
+            WHERE referrer_id = ?
+        """, (user_id,)).fetchone()["total"]
 
-    await message.answer(
-        "🔗 <b>Твоя персональная ссылка:</b>\n\n"
+    return (
+        "🔗 <b>РЕФЕРАЛЬНАЯ ССЫЛКА</b>\n\n"
+        f"{user_money_text(user_id)}\n\n"
+        f"👥 Приглашено участников: <b>{count}</b>\n\n"
+        "Твоя личная ссылка:\n"
         f"<code>{html.escape(link)}</code>\n\n"
-        f"👥 Приглашено: {count}\n\n"
-        f"{user_money_text(user_id)}"
+        "Отправляй ссылку друзьям. Когда они вступят в группу по ней, "
+        "они появятся в твоей статистике."
     )
 
 
-@dp.message(Command("ref"))
-@dp.message(F.text == "🔗 Реферальная ссылка")
-async def referral(message: Message):
-    register_user(message.from_user)
-    await send_referral_info(message, message.from_user.id)
-
-
 @dp.callback_query(F.data == "menu_ref")
-async def inline_ref(call: CallbackQuery):
+async def menu_ref(call: CallbackQuery):
     register_user(call.from_user)
-    await send_referral_info(call.message, call.from_user.id)
+
+    try:
+        text = await referral_text(call.from_user.id)
+    except Exception:
+        text = (
+            "🔗 <b>РЕФЕРАЛЬНАЯ СИСТЕМА</b>\n\n"
+            f"{user_money_text(call.from_user.id)}\n\n"
+            "Не удалось создать ссылку. Проверь, что бот является "
+            "администратором группы @lollypopvpn."
+        )
+
+    await call.message.edit_text(
+        text,
+        reply_markup=back_keyboard()
+    )
     await call.answer()
 
 
-# ============== УЧЁТ ВСТУПЛЕНИЙ ПО ССЫЛКЕ ==============
-
 @dp.chat_member()
-async def track_referral(event: ChatMemberUpdated):
+async def track_referral(event):
     if event.chat.username != GROUP_ID.lstrip("@"):
         return
 
@@ -460,108 +638,66 @@ async def track_referral(event: ChatMemberUpdated):
     if not joined:
         return
 
-    member = event.new_chat_member.user
+    user = event.new_chat_member.user
 
-    if member.is_bot or not event.invite_link:
+    if user.is_bot or not event.invite_link:
         return
 
+    link = event.invite_link.invite_link
+
     with db() as con:
-        ref = con.execute(
-            "SELECT owner_id FROM referral_links WHERE link=?",
-            (event.invite_link.invite_link,)
-        ).fetchone()
+        ref = con.execute("""
+            SELECT owner_id FROM referral_links
+            WHERE link = ?
+        """, (link,)).fetchone()
 
         if not ref:
             return
 
         referrer_id = ref["owner_id"]
 
-        if referrer_id == member.id:
+        if referrer_id == user.id:
             return
 
         con.execute("""
             INSERT OR IGNORE INTO users
-            (user_id, username, balance, paid)
-            VALUES (?, ?, '0', '0')
-        """, (member.id, member.username))
+            (user_id, username, full_name, balance, paid, created_at)
+            VALUES (?, ?, ?, '0', '0', ?)
+        """, (
+            user.id,
+            user.username or "",
+            user.full_name or "",
+            datetime.now(timezone.utc).isoformat()
+        ))
 
         con.execute("""
             INSERT OR IGNORE INTO referral_joins
             (joined_user_id, referrer_id)
             VALUES (?, ?)
-        """, (member.id, referrer_id))
+        """, (user.id, referrer_id))
 
 
-# ============== БАЛАНС ==============
-
-async def send_balance(message, user_id):
-    await message.answer(
-        "💰 <b>Твой баланс</b>\n\n"
-        f"{user_money_text(user_id)}"
-    )
-
-
-@dp.message(Command("balance"))
-@dp.message(F.text == "💰 Баланс")
-async def balance_command(message: Message):
-    register_user(message.from_user)
-
-    parts = (message.text or "").split()
-
-    if message.from_user.id == ADMIN_ID and len(parts) == 2:
-        try:
-            uid = int(parts[1])
-        except ValueError:
-            await message.answer("Используй: /balance ID")
-            return
-
-        with db() as con:
-            user = con.execute(
-                "SELECT balance, paid FROM users WHERE user_id=?",
-                (uid,)
-            ).fetchone()
-
-        if not user:
-            await message.answer("Пользователь не найден.")
-            return
-
-        await message.answer(
-            f"👤 ID: <code>{uid}</code>\n"
-            f"💰 Баланс: {fmt(Decimal(user['balance'] or '0'))}\n"
-            f"💸 Выплачено: {fmt(Decimal(user['paid'] or '0'))}"
-        )
-        return
-
-    await send_balance(message, message.from_user.id)
-
-
-@dp.callback_query(F.data == "menu_balance")
-async def inline_balance(call: CallbackQuery):
-    register_user(call.from_user)
-    await send_balance(call.message, call.from_user.id)
-    await call.answer()
-
-
-# ============== ПОДАЧА ЗАЯВКИ ==============
-
-async def begin_application(message, state):
-    await state.clear()
-    await message.answer(
-        "📤 Выбери категорию ролика:",
-        reply_markup=categories_keyboard()
-    )
-
-
-@dp.message(Command("submit"))
-@dp.message(F.text == "📤 Подать заявку")
-async def submit_start(message: Message, state: FSMContext):
-    register_user(message.from_user)
-    await begin_application(message, state)
-
+# ================= ПОДАЧА ЗАЯВКИ =================
 
 @dp.callback_query(F.data == "menu_submit")
-async def inline_submit(call: CallbackQuery, state: FSMContext):
-    await begin_application(call.message, state)
+async def menu_submit(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    register_user(call.from_user)
+
+    text = (
+        "📤 <b>ПОДАТЬ ЗАЯВКУ</b>\n\n"
+        f"{user_money_text(call.from_user.id)}\n\n"
+        "Выбери категорию контента:\n\n"
+        "📱 VPN — $5 за 10 000 просмотров\n"
+        "🤖 ИИ-контент — $3 за 10 000 просмотров\n"
+        "🎬 Нарезки — $2 за 10 000 просмотров\n\n"
+        "Минимум для заявки — 10 000 просмотров."
+    )
+
+    await call.message.edit_text(
+        text,
+        reply_markup=categories_keyboard()
+    )
     await call.answer()
 
 
@@ -570,17 +706,20 @@ async def choose_category(call: CallbackQuery, state: FSMContext):
     category = call.data.replace("category_", "")
 
     if category not in RATES:
-        await call.answer("Неизвестная категория.", show_alert=True)
+        await call.answer("Неизвестная категория", show_alert=True)
         return
 
+    await state.clear()
     await state.update_data(category=category)
     await state.set_state(ApplicationState.url)
 
-    await call.message.answer(
-        f"Выбрана категория: {NAMES[category]}.\n\n"
-        "Отправь ссылку на ролик."
+    await call.message.edit_text(
+        f"📤 <b>ЗАЯВКА: {CATEGORY_NAMES[category]}</b>\n\n"
+        f"{user_money_text(call.from_user.id)}\n\n"
+        "Отправь ссылку на публикацию.\n"
+        "Ссылка должна начинаться с http:// или https://",
+        reply_markup=back_keyboard()
     )
-
     await call.answer()
 
 
@@ -588,9 +727,9 @@ async def choose_category(call: CallbackQuery, state: FSMContext):
 async def application_url(message: Message, state: FSMContext):
     url = (message.text or "").strip()
 
-    if not re.match(r"^https?://\S+$", url):
+    if not valid_url(url):
         await message.answer(
-            "Отправь корректную ссылку, начинающуюся с http:// или https://."
+            "❌ Отправь корректную ссылку, начинающуюся с http:// или https://."
         )
         return
 
@@ -598,42 +737,77 @@ async def application_url(message: Message, state: FSMContext):
     await state.set_state(ApplicationState.views)
 
     await message.answer(
-        "Укажи количество просмотров.\n"
+        "🔢 Теперь отправь количество просмотров.\n\n"
         "Минимум — 10 000."
     )
 
 
 @dp.message(ApplicationState.views)
 async def application_views(message: Message, state: FSMContext):
-    raw = (message.text or "").replace(" ", "").replace(",", "")
+    value = (message.text or "").replace(" ", "").replace(",", "")
 
-    if not raw.isdigit():
-        await message.answer("Введи количество просмотров цифрами.")
+    if not value.isdigit():
+        await message.answer("❌ Отправь количество просмотров числом.")
         return
 
-    views = int(raw)
+    views = int(value)
 
     if views < MIN_VIEWS:
         await message.answer(
-            "❌ Минимум для заявки — 10 000 просмотров."
+            f"❌ Минимум для заявки — {MIN_VIEWS:,} просмотров."
         )
         return
 
+    await state.update_data(views=views)
+    await state.set_state(ApplicationState.proof)
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Пропустить",
+                callback_data="proof_skip"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Отмена",
+                callback_data="cancel_application"
+            )
+        ]
+    ])
+
+    await message.answer(
+        "📎 Пришли подтверждение просмотров: скриншот, видео или документ.\n\n"
+        "Если подтверждения нет, можешь пропустить этот шаг.",
+        reply_markup=keyboard
+    )
+
+
+async def save_application(message: Message, state: FSMContext):
     data = await state.get_data()
+
     category = data["category"]
-    uid = message.from_user.id
+    url = data["url"]
+    views = data["views"]
+    proof_file_id = data.get("proof_file_id", "")
+    proof_type = data.get("proof_type", "")
 
     with db() as con:
         cur = con.execute("""
-            INSERT INTO applications
-            (user_id, category, url, views, status, reward, comment, created_at)
-            VALUES (?, ?, ?, ?, 'pending', '0', '', ?)
+            INSERT INTO applications (
+                user_id, category, url, views,
+                status, reward, comment,
+                proof_file_id, proof_type, created_at
+            )
+            VALUES (?, ?, ?, ?, 'pending', '0', '', ?, ?, ?)
         """, (
-            uid,
+            message.from_user.id,
             category,
-            data["url"],
+            url,
             views,
-            datetime.now().isoformat()
+            proof_file_id,
+            proof_type,
+            datetime.now(timezone.utc).isoformat()
         ))
 
         app_id = cur.lastrowid
@@ -641,66 +815,174 @@ async def application_views(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        f"✅ Заявка №{app_id} отправлена!\n\n"
-        "Администратор проверит её в течение 7 дней.\n"
-        "После проверки ты получишь уведомление.\n\n"
-        f"{user_money_text(uid)}"
+        "✅ <b>Заявка отправлена!</b>\n\n"
+        f"Номер: #{app_id}\n"
+        f"Категория: {CATEGORY_NAMES[category]}\n"
+        f"Просмотры: {views:,}\n\n"
+        "Администратор проверит заявку в течение 7 дней.\n\n"
+        f"{user_money_text(message.from_user.id)}"
     )
 
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username else "Нет username"
-    )
+    user = message.from_user
+    username = f"@{user.username}" if user.username else "Нет username"
 
     admin_text = (
-        f"📥 <b>НОВАЯ ЗАЯВКА №{app_id}</b>\n\n"
-        f"👤 {html.escape(message.from_user.full_name)}\n"
+        f"📥 <b>НОВАЯ ЗАЯВКА #{app_id}</b>\n\n"
+        f"👤 Пользователь: {html.escape(user.full_name)}\n"
+        f"🆔 ID: <code>{user.id}</code>\n"
         f"Username: {html.escape(username)}\n"
-        f"🆔 ID: <code>{uid}</code>\n"
-        f"📂 Категория: {NAMES[category]}\n"
-        f"👁 Просмотры: {views}\n"
-        f"🔗 Ссылка: {html.escape(data['url'])}\n\n"
-        f"{user_money_text(uid)}"
+        f"Категория: {CATEGORY_NAMES[category]}\n"
+        f"Просмотры: {views:,}\n"
+        f"Ссылка: {html.escape(url)}\n"
+        f"Расчётная сумма: {money(RATES[category] * views / MIN_VIEWS)}\n\n"
+        f"{user_money_text(user.id)}"
     )
 
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            admin_text,
-            reply_markup=application_keyboard(app_id)
-        )
-    except Exception as e:
-        print("Ошибка отправки заявки администратору:", e)
+    await bot.send_message(
+        ADMIN_ID,
+        admin_text,
+        reply_markup=application_keyboard(app_id)
+    )
+
+    if proof_file_id:
+        try:
+            if proof_type == "photo":
+                await bot.send_photo(ADMIN_ID, proof_file_id)
+            elif proof_type == "video":
+                await bot.send_video(ADMIN_ID, proof_file_id)
+            elif proof_type == "document":
+                await bot.send_document(ADMIN_ID, proof_file_id)
+        except Exception:
+            pass
 
 
-# ============== ПРОВЕРКА ЗАЯВОК ==============
-
-@dp.callback_query(
-    F.data.startswith("accept_") | F.data.startswith("reject_")
-)
-async def review_application(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа!", show_alert=True)
+@dp.callback_query(F.data == "proof_skip")
+async def proof_skip(call: CallbackQuery, state: FSMContext):
+    if await state.get_state() != ApplicationState.proof.state:
+        await call.answer("Нет активной заявки.", show_alert=True)
         return
 
-    accepted = call.data.startswith("accept_")
+    await call.answer()
+    await call.message.edit_reply_markup(reply_markup=None)
+
+    data = await state.get_data()
+    category = data["category"]
+    url = data["url"]
+    views = data["views"]
+
+    with db() as con:
+        cur = con.execute("""
+            INSERT INTO applications (
+                user_id, category, url, views,
+                status, reward, comment, created_at
+            )
+            VALUES (?, ?, ?, ?, 'pending', '0', '', ?)
+        """, (
+            call.from_user.id,
+            category,
+            url,
+            views,
+            datetime.now(timezone.utc).isoformat()
+        ))
+        app_id = cur.lastrowid
+
+    await state.clear()
+
+    await call.message.answer(
+        "✅ <b>Заявка отправлена!</b>\n\n"
+        f"Номер: #{app_id}\n"
+        f"Категория: {CATEGORY_NAMES[category]}\n"
+        f"Просмотры: {views:,}\n\n"
+        "Администратор проверит заявку в течение 7 дней.\n\n"
+        f"{user_money_text(call.from_user.id)}"
+    )
+
+    user = call.from_user
+    username = f"@{user.username}" if user.username else "Нет username"
+
+    admin_text = (
+        f"📥 <b>НОВАЯ ЗАЯВКА #{app_id}</b>\n\n"
+        f"👤 Пользователь: {html.escape(user.full_name)}\n"
+        f"🆔 ID: <code>{user.id}</code>\n"
+        f"Username: {html.escape(username)}\n"
+        f"Категория: {CATEGORY_NAMES[category]}\n"
+        f"Просмотры: {views:,}\n"
+        f"Ссылка: {html.escape(url)}\n"
+        f"Расчётная сумма: {money(RATES[category] * views / MIN_VIEWS)}\n\n"
+        f"{user_money_text(user.id)}"
+    )
+
+    await bot.send_message(
+        ADMIN_ID,
+        admin_text,
+        reply_markup=application_keyboard(app_id)
+    )
+
+
+@dp.message(ApplicationState.proof, F.photo)
+async def application_proof_photo(message: Message, state: FSMContext):
+    await state.update_data(
+        proof_file_id=message.photo[-1].file_id,
+        proof_type="photo"
+    )
+    await save_application(message, state)
+
+
+@dp.message(ApplicationState.proof, F.video)
+async def application_proof_video(message: Message, state: FSMContext):
+    await state.update_data(
+        proof_file_id=message.video.file_id,
+        proof_type="video"
+    )
+    await save_application(message, state)
+
+
+@dp.message(ApplicationState.proof, F.document)
+async def application_proof_document(message: Message, state: FSMContext):
+    await state.update_data(
+        proof_file_id=message.document.file_id,
+        proof_type="document"
+    )
+    await save_application(message, state)
+
+
+@dp.callback_query(F.data == "cancel_application")
+async def cancel_application(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.message.edit_text(
+        "❌ Подача заявки отменена.",
+        reply_markup=back_keyboard()
+    )
+    await call.answer()
+
+
+# ================= ПРОВЕРКА ЗАЯВОК АДМИНИСТРАТОРОМ =================
+
+@dp.callback_query(F.data.startswith("accept_"))
+@dp.callback_query(F.data.startswith("reject_"))
+async def review_application_start(call: CallbackQuery, state: FSMContext):
+    if not admin_only(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    action, app_id_text = call.data.split("_", 1)
 
     try:
-        app_id = int(call.data.split("_")[1])
-    except (ValueError, IndexError):
-        await call.answer("Неверный номер заявки.", show_alert=True)
+        app_id = int(app_id_text)
+    except ValueError:
+        await call.answer("Некорректная заявка.", show_alert=True)
         return
 
     with db() as con:
         cur = con.execute("""
             UPDATE applications
-            SET status='reviewing'
-            WHERE id=? AND status='pending'
+            SET status = 'reviewing'
+            WHERE id = ? AND status = 'pending'
         """, (app_id,))
 
-        if cur.rowcount != 1:
+        if cur.rowcount == 0:
             await call.answer(
-                "Заявка уже проверяется или обработана.",
+                "Заявка уже обработана или не найдена.",
                 show_alert=True
             )
             return
@@ -708,86 +990,73 @@ async def review_application(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.update_data(
         app_id=app_id,
-        accepted=accepted
+        decision=action
     )
     await state.set_state(ReviewState.comment)
 
     await call.message.answer(
-        f"Заявка №{app_id}\n"
-        f"Решение: {'ПРИНЯТЬ' if accepted else 'ОТКЛОНИТЬ'}.\n\n"
-        "Напиши комментарий пользователю.\n"
-        "Если комментарий не нужен, отправь дефис: -"
+        f"📝 Заявка #{app_id} взята на проверку.\n\n"
+        "Отправь комментарий пользователю.\n"
+        "Если комментарий не нужен, отправь символ -."
     )
-
-    await call.answer("Ожидаю комментарий")
+    await call.answer()
 
 
 @dp.message(ReviewState.comment)
 async def finish_review(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if not admin_only(message.from_user.id):
         return
 
     data = await state.get_data()
-    app_id = data.get("app_id")
-    accepted = data.get("accepted")
-
-    if not app_id or accepted is None:
-        await state.clear()
-        await message.answer("Не удалось найти заявку. Начни проверку заново.")
-        return
+    app_id = data["app_id"]
+    decision = data["decision"]
 
     comment = (message.text or "").strip()
-
     if comment == "-":
         comment = ""
 
     with db() as con:
-        app = con.execute(
-            "SELECT * FROM applications WHERE id=?",
-            (app_id,)
-        ).fetchone()
+        app = con.execute("""
+            SELECT * FROM applications
+            WHERE id = ? AND status = 'reviewing'
+        """, (app_id,)).fetchone()
 
-        if not app or app["status"] != "reviewing":
+        if not app:
             await state.clear()
-            await message.answer("Заявка уже обработана.")
+            await message.answer("Заявка не найдена или уже обработана.")
             return
 
         uid = app["user_id"]
 
-        if accepted:
+        if decision == "accept":
             reward = (
                 RATES[app["category"]]
                 * Decimal(app["views"])
                 / Decimal(MIN_VIEWS)
-            ).quantize(Decimal("0.01"))
-
-            cur = con.execute("""
-                UPDATE applications
-                SET status='approved', reward=?, comment=?
-                WHERE id=? AND status='reviewing'
-            """, (str(reward), comment, app_id))
-
-            if cur.rowcount != 1:
-                await state.clear()
-                await message.answer("Заявка уже обработана.")
-                return
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             user = con.execute(
-                "SELECT balance FROM users WHERE user_id=?",
+                "SELECT balance FROM users WHERE user_id = ?",
                 (uid,)
             ).fetchone()
 
             if not user:
                 await state.clear()
-                await message.answer("Пользователь не найден в базе.")
+                await message.answer("Пользователь не найден.")
                 return
 
-            new_balance = Decimal(user["balance"] or "0") + reward
+            new_balance = Decimal(user["balance"]) + reward
 
-            con.execute(
-                "UPDATE users SET balance=? WHERE user_id=?",
-                (str(new_balance), uid)
-            )
+            con.execute("""
+                UPDATE applications
+                SET status = 'approved', reward = ?, comment = ?
+                WHERE id = ? AND status = 'reviewing'
+            """, (str(reward), comment, app_id))
+
+            con.execute("""
+                UPDATE users SET balance = ?
+                WHERE user_id = ?
+            """, (str(new_balance), uid))
 
             con.execute("""
                 INSERT INTO transactions
@@ -796,119 +1065,159 @@ async def finish_review(message: Message, state: FSMContext):
             """, (
                 uid,
                 str(reward),
-                f"Заявка №{app_id}",
-                datetime.now().isoformat()
+                f"Оплата заявки #{app_id}",
+                datetime.now(timezone.utc).isoformat()
             ))
 
-        else:
-            cur = con.execute("""
-                UPDATE applications
-                SET status='rejected', comment=?
-                WHERE id=? AND status='reviewing'
-            """, (comment, app_id))
-
-            if cur.rowcount != 1:
-                await state.clear()
-                await message.answer("Заявка уже обработана.")
-                return
-
-            reward = Decimal("0")
-
-    await state.clear()
-
-    if accepted:
-        user_text = (
-            f"🎉 Твоя заявка №{app_id} одобрена!\n\n"
-            f"Начислено: {fmt(reward)}\n"
-            f"{user_money_text(uid)}"
-        )
-    else:
-        user_text = (
-            f"❌ Твоя заявка №{app_id} отклонена.\n\n"
-            f"{user_money_text(uid)}"
-        )
-
-    if comment:
-        user_text += (
-            f"\n\n💬 Комментарий администратора:\n"
-            f"{html.escape(comment)}"
-        )
-
-    try:
-        await bot.send_message(uid, user_text)
-        await message.answer(
-            f"✅ Заявка №{app_id} обработана. Пользователь уведомлён."
-        )
-    except Exception as e:
-        await message.answer(
-            f"Заявка №{app_id} обработана, но уведомление не доставлено.\n"
-            "Пользователь должен открыть бота и нажать /start.\n"
-            f"Ошибка: {html.escape(str(e)[:200])}"
+            result = (
+                "✅ <b>Заявка одобрена!</b>\n\n"
+                f"Начислено: <b>{money(reward)}</b>"
             )
 
-# ============== ВЫВОД ДЕНЕГ ==============
+        else:
+            con.execute("""
+                UPDATE applications
+                SET status = 'rejected', comment = ?
+                WHERE id = ? AND status = 'reviewing'
+            """, (comment, app_id))
 
-async def begin_withdraw(message, user_id, state):
+            result = "❌ <b>Заявка отклонена.</b>"
+
     await state.clear()
 
-    current = get_balance(user_id)
-
-    if current < MIN_WITHDRAW:
-        await message.answer(
-            f"❌ Минимальный вывод — {fmt(MIN_WITHDRAW)}.\n\n"
-            f"{user_money_text(user_id)}"
-        )
-        return
-
-    await state.set_state(WithdrawState.amount)
-
-    await message.answer(
-        "💸 <b>Заявка на вывод</b>\n\n"
-        f"Доступно: {fmt(current)}\n"
-        f"Минимум: {fmt(MIN_WITHDRAW)}\n\n"
-        "Напиши сумму, которую хочешь вывести."
+    notification = (
+        f"{result}\n\n"
+        f"Заявка: #{app_id}\n"
     )
 
+    if comment:
+        notification += f"Комментарий: {html.escape(comment)}\n"
 
-@dp.message(Command("withdraw"))
-@dp.message(F.text == "💸 Вывести деньги")
-async def withdraw_start(message: Message, state: FSMContext):
-    register_user(message.from_user)
-    await begin_withdraw(message, message.from_user.id, state)
+    notification += f"\n{user_money_text(uid)}"
+
+    try:
+        await bot.send_message(uid, notification)
+    except Exception:
+        await message.answer(
+            "Решение сохранено, но уведомление пользователю отправить не удалось."
+        )
+    else:
+        await message.answer(
+            f"Готово. Заявка #{app_id} обработана, уведомление отправлено."
+    )
+
+# ================= ВЫВОД СРЕДСТВ =================
+
+async def show_withdraw_info(message, uid):
+    text = (
+        "💸 <b>ВЫВОД СРЕДСТВ</b>\n\n"
+        f"{user_money_text(uid)}\n\n"
+        f"Минимальная сумма вывода: <b>{money(MIN_WITHDRAW)}</b>\n\n"
+        "Нажми кнопку ниже, чтобы создать заявку на вывод."
+    )
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="💸 Создать заявку на вывод",
+                callback_data="start_withdraw"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📜 История выводов",
+                callback_data="withdraw_history"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="menu_home"
+            )
+        ]
+    ])
+
+    await message.edit_text(text, reply_markup=keyboard)
 
 
 @dp.callback_query(F.data == "menu_withdraw")
-async def inline_withdraw(call: CallbackQuery, state: FSMContext):
+async def menu_withdraw(call: CallbackQuery):
     register_user(call.from_user)
-    await begin_withdraw(call.message, call.from_user.id, state)
+    await show_withdraw_info(call.message, call.from_user.id)
     await call.answer()
+
+
+@dp.callback_query(F.data == "start_withdraw")
+async def start_withdraw(call: CallbackQuery, state: FSMContext):
+    uid = call.from_user.id
+    current = get_balance(uid)
+
+    if current < MIN_WITHDRAW:
+        await call.answer(
+            f"Минимальный вывод — {money(MIN_WITHDRAW)}. "
+            f"Твой баланс — {money(current)}.",
+            show_alert=True
+        )
+        return
+
+    await state.clear()
+    await state.set_state(WithdrawState.amount)
+
+    await call.message.answer(
+        "💸 <b>Создание заявки на вывод</b>\n\n"
+        f"{user_money_text(uid)}\n\n"
+        f"Минимальная сумма: {money(MIN_WITHDRAW)}\n\n"
+        "Отправь сумму, которую хочешь вывести."
+    )
+    await call.answer()
+
+
+@dp.message(Command("withdraw"))
+async def withdraw_command(message: Message, state: FSMContext):
+    register_user(message.from_user)
+    current = get_balance(message.from_user.id)
+
+    if current < MIN_WITHDRAW:
+        await message.answer(
+            f"Минимальная сумма вывода — {money(MIN_WITHDRAW)}.\n\n"
+            f"{user_money_text(message.from_user.id)}"
+        )
+        return
+
+    await state.clear()
+    await state.set_state(WithdrawState.amount)
+
+    await message.answer(
+        "💸 <b>Создание заявки на вывод</b>\n\n"
+        f"{user_money_text(message.from_user.id)}\n\n"
+        f"Минимальная сумма: {money(MIN_WITHDRAW)}\n\n"
+        "Отправь сумму, которую хочешь вывести."
+    )
 
 
 @dp.message(WithdrawState.amount)
 async def withdraw_amount(message: Message, state: FSMContext):
     try:
         amount = Decimal(
-            (message.text or "").replace(",", ".").strip()
+            (message.text or "").replace(",", ".").replace("$", "").strip()
         )
     except InvalidOperation:
-        await message.answer("Введи сумму цифрами.")
+        await message.answer("❌ Введи корректную сумму, например 30 или 35.50.")
         return
 
     if not amount.is_finite() or amount <= 0:
-        await message.answer("Укажи корректную сумму.")
+        await message.answer("❌ Сумма должна быть больше нуля.")
         return
 
     if amount < MIN_WITHDRAW:
         await message.answer(
-            f"Минимальная сумма вывода — {fmt(MIN_WITHDRAW)}."
+            f"❌ Минимальная сумма вывода — {money(MIN_WITHDRAW)}."
         )
         return
 
-    current = get_balance(message.from_user.id)
-
-    if amount > current:
+    if amount > get_balance(message.from_user.id):
         await message.answer(
-            "❌ Недостаточно средств.\n\n"
+            "❌ На балансе недостаточно средств.\n\n"
             f"{user_money_text(message.from_user.id)}"
         )
         return
@@ -917,7 +1226,9 @@ async def withdraw_amount(message: Message, state: FSMContext):
     await state.set_state(WithdrawState.details)
 
     await message.answer(
-        "💳 Напиши реквизиты для получения выплаты."
+        f"Сумма вывода: <b>{money(amount)}</b>\n\n"
+        "Теперь отправь реквизиты для получения выплаты.\n"
+        "Например: номер карты или данные платёжного кошелька."
     )
 
 
@@ -925,8 +1236,8 @@ async def withdraw_amount(message: Message, state: FSMContext):
 async def withdraw_details(message: Message, state: FSMContext):
     details = (message.text or "").strip()
 
-    if len(details) < 3:
-        await message.answer("Укажи корректные реквизиты.")
+    if len(details) < 4:
+        await message.answer("❌ Отправь корректные платёжные реквизиты.")
         return
 
     data = await state.get_data()
@@ -935,36 +1246,34 @@ async def withdraw_details(message: Message, state: FSMContext):
 
     with db() as con:
         user = con.execute(
-            "SELECT balance FROM users WHERE user_id=?",
+            "SELECT balance FROM users WHERE user_id = ?",
             (uid,)
         ).fetchone()
 
-        if not user:
-            await state.clear()
-            await message.answer("Пользователь не найден.")
-            return
-
-        current = Decimal(user["balance"] or "0")
-
-        if current < amount:
+        if not user or Decimal(user["balance"]) < amount:
             await state.clear()
             await message.answer(
-                "Недостаточно средств. Проверь баланс и начни заново."
+                "❌ Недостаточно средств для создания заявки."
             )
             return
 
-        new_balance = current - amount
+        new_balance = Decimal(user["balance"]) - amount
 
-        con.execute(
-            "UPDATE users SET balance=? WHERE user_id=?",
-            (str(new_balance), uid)
-        )
+        con.execute("""
+            UPDATE users SET balance = ?
+            WHERE user_id = ?
+        """, (str(new_balance), uid))
 
         cur = con.execute("""
             INSERT INTO withdrawals
-            (user_id, amount, details, status)
-            VALUES (?, ?, ?, 'pending')
-        """, (uid, str(amount), details))
+            (user_id, amount, details, status, created_at)
+            VALUES (?, ?, ?, 'pending', ?)
+        """, (
+            uid,
+            str(amount),
+            details,
+            datetime.now(timezone.utc).isoformat()
+        ))
 
         withdrawal_id = cur.lastrowid
 
@@ -975,78 +1284,114 @@ async def withdraw_details(message: Message, state: FSMContext):
         """, (
             uid,
             str(-amount),
-            f"Заявка на вывод №{withdrawal_id}",
-            datetime.now().isoformat()
+            f"Заявка на вывод #{withdrawal_id}",
+            datetime.now(timezone.utc).isoformat()
         ))
 
     await state.clear()
 
     await message.answer(
-        f"✅ Заявка на вывод №{withdrawal_id} отправлена!\n\n"
-        f"Сумма: {fmt(amount)}\n"
-        f"{user_money_text(uid)}\n\n"
-        "Администратор проверит заявку."
-    )
-
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username else "Нет username"
-    )
-
-    admin_text = (
-        f"💸 <b>ЗАЯВКА НА ВЫВОД №{withdrawal_id}</b>\n\n"
-        f"👤 {html.escape(message.from_user.full_name)}\n"
-        f"Username: {html.escape(username)}\n"
-        f"🆔 ID: <code>{uid}</code>\n"
-        f"💰 Сумма: {fmt(amount)}\n"
-        f"💳 Реквизиты: <code>{html.escape(details)}</code>\n\n"
+        "✅ <b>Заявка на вывод создана!</b>\n\n"
+        f"Номер: #{withdrawal_id}\n"
+        f"Сумма: {money(amount)}\n"
+        "Статус: ⏳ На рассмотрении\n\n"
         f"{user_money_text(uid)}"
     )
 
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            admin_text,
-            reply_markup=withdrawal_keyboard(withdrawal_id)
-        )
-    except Exception as e:
-        print("Ошибка отправки заявки на вывод:", e)
+    user = message.from_user
+    username = f"@{user.username}" if user.username else "Нет username"
+
+    await bot.send_message(
+        ADMIN_ID,
+        (
+            f"💸 <b>НОВАЯ ЗАЯВКА НА ВЫВОД #{withdrawal_id}</b>\n\n"
+            f"Пользователь: {html.escape(user.full_name)}\n"
+            f"ID: <code>{uid}</code>\n"
+            f"Username: {html.escape(username)}\n"
+            f"Сумма: <b>{money(amount)}</b>\n"
+            f"Реквизиты: <code>{html.escape(details)}</code>\n\n"
+            f"{user_money_text(uid)}"
+        ),
+        reply_markup=withdrawal_keyboard(withdrawal_id)
+    )
 
 
-# ============== ОБРАБОТКА ВЫПЛАТ ==============
+# ================= ИСТОРИЯ ВЫВОДОВ =================
 
-@dp.callback_query(
-    F.data.startswith("withdraw_paid_") |
-    F.data.startswith("withdraw_reject_")
-)
+@dp.callback_query(F.data == "withdraw_history")
+async def withdraw_history(call: CallbackQuery):
+    uid = call.from_user.id
+
+    with db() as con:
+        rows = con.execute("""
+            SELECT * FROM withdrawals
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 15
+        """, (uid,)).fetchall()
+
+    names = {
+        "pending": "⏳ На рассмотрении",
+        "paid": "✅ Выплачено",
+        "rejected": "❌ Отклонено"
+    }
+
+    text = (
+        "📜 <b>ИСТОРИЯ ВЫВОДОВ</b>\n\n"
+        f"{user_money_text(uid)}\n\n"
+    )
+
+    if rows:
+        for item in rows:
+            text += (
+                f"<b>Заявка #{item['id']}</b>\n"
+                f"Сумма: {money(item['amount'])}\n"
+                f"Статус: {names.get(item['status'], item['status'])}\n"
+                f"Дата: {format_date(item['created_at'])}\n\n"
+            )
+    else:
+        text += "Заявок на вывод пока нет."
+
+    await call.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад",
+                    callback_data="menu_withdraw"
+                )
+            ]
+        ])
+    )
+    await call.answer()
+
+
+# ================= ОБРАБОТКА ВЫПЛАТ АДМИНОМ =================
+
+@dp.callback_query(F.data.startswith("withdraw_paid_"))
+@dp.callback_query(F.data.startswith("withdraw_reject_"))
 async def process_withdrawal(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа!", show_alert=True)
+    if not admin_only(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
         return
 
     parts = call.data.split("_")
-
+    action = parts[1]
     try:
         withdrawal_id = int(parts[2])
     except (ValueError, IndexError):
-        await call.answer("Неверный номер заявки.", show_alert=True)
+        await call.answer("Некорректная заявка.", show_alert=True)
         return
 
-    paid = parts[1] == "paid"
-
     with db() as con:
-        withdrawal = con.execute(
-            "SELECT * FROM withdrawals WHERE id=?",
-            (withdrawal_id,)
-        ).fetchone()
+        withdrawal = con.execute("""
+            SELECT * FROM withdrawals
+            WHERE id = ? AND status = 'pending'
+        """, (withdrawal_id,)).fetchone()
 
         if not withdrawal:
-            await call.answer("Заявка не найдена.", show_alert=True)
-            return
-
-        if withdrawal["status"] != "pending":
             await call.answer(
-                "Заявка уже обработана.",
+                "Заявка уже обработана или не найдена.",
                 show_alert=True
             )
             return
@@ -1054,113 +1399,110 @@ async def process_withdrawal(call: CallbackQuery):
         uid = withdrawal["user_id"]
         amount = Decimal(withdrawal["amount"])
 
-        if paid:
+        if action == "paid":
             cur = con.execute("""
                 UPDATE withdrawals
-                SET status='paid'
-                WHERE id=? AND status='pending'
+                SET status = 'paid'
+                WHERE id = ? AND status = 'pending'
             """, (withdrawal_id,))
 
-            if cur.rowcount != 1:
+            if cur.rowcount == 0:
                 await call.answer("Заявка уже обработана.", show_alert=True)
                 return
 
             user = con.execute(
-                "SELECT paid FROM users WHERE user_id=?",
+                "SELECT paid FROM users WHERE user_id = ?",
                 (uid,)
             ).fetchone()
 
-            old_paid = Decimal(user["paid"] or "0")
-            new_paid = old_paid + amount
+            if user:
+                new_paid = Decimal(user["paid"]) + amount
+                con.execute("""
+                    UPDATE users SET paid = ?
+                    WHERE user_id = ?
+                """, (str(new_paid), uid))
 
-            con.execute(
-                "UPDATE users SET paid=? WHERE user_id=?",
-                (str(new_paid), uid)
+            result = (
+                "✅ <b>Выплата подтверждена!</b>\n\n"
+                f"Сумма: {money(amount)}"
             )
 
-            status_text = "✅ ВЫПЛАЧЕНО"
+            admin_result = f"Заявка #{withdrawal_id} отмечена как выплаченная."
 
-            user_text = (
-                f"🎉 Выплата по заявке №{withdrawal_id} выполнена!\n\n"
-                f"Получено: {fmt(amount)}\n"
-                f"{user_money_text(uid)}"
+        elif action == "reject":
+            cur = con.execute("""
+                UPDATE withdrawals
+                SET status = 'rejected'
+                WHERE id = ? AND status = 'pending'
+            """, (withdrawal_id,))
+
+            if cur.rowcount == 0:
+                await call.answer("Заявка уже обработана.", show_alert=True)
+                return
+
+            user = con.execute(
+                "SELECT balance FROM users WHERE user_id = ?",
+                (uid,)
+            ).fetchone()
+
+            if user:
+                new_balance = Decimal(user["balance"]) + amount
+
+                con.execute("""
+                    UPDATE users SET balance = ?
+                    WHERE user_id = ?
+                """, (str(new_balance), uid))
+
+                con.execute("""
+                    INSERT INTO transactions
+                    (user_id, amount, description, created_at)
+                    VALUES (?, ?, ?, ?)
+                """, (
+                    uid,
+                    str(amount),
+                    f"Возврат по отклонённой заявке #{withdrawal_id}",
+                    datetime.now(timezone.utc).isoformat()
+                ))
+
+            result = (
+                "❌ <b>Заявка на вывод отклонена.</b>\n\n"
+                f"Сумма {money(amount)} возвращена на баланс."
             )
+
+            admin_result = f"Заявка #{withdrawal_id} отклонена."
 
         else:
-            cur = con.execute("""
-                UPDATE withdrawals
-                SET status='rejected'
-                WHERE id=? AND status='pending'
-            """, (withdrawal_id,))
+            await call.answer("Неизвестное действие.", show_alert=True)
+            return
 
-            if cur.rowcount != 1:
-                await call.answer("Заявка уже обработана.", show_alert=True)
-                return
-
-            user = con.execute(
-                "SELECT balance FROM users WHERE user_id=?",
-                (uid,)
-            ).fetchone()
-
-            old_balance = Decimal(user["balance"] or "0")
-            new_balance = old_balance + amount
-
-            con.execute(
-                "UPDATE users SET balance=? WHERE user_id=?",
-                (str(new_balance), uid)
-            )
-
-            con.execute("""
-                INSERT INTO transactions
-                (user_id, amount, description, created_at)
-                VALUES (?, ?, ?, ?)
-            """, (
-                uid,
-                str(amount),
-                f"Возврат заявки на вывод №{withdrawal_id}",
-                datetime.now().isoformat()
-            ))
-
-            status_text = "❌ ОТКЛОНЕНО"
-
-            user_text = (
-                f"❌ Заявка на вывод №{withdrawal_id} отклонена.\n\n"
-                f"Возвращено: {fmt(amount)}\n"
-                f"{user_money_text(uid)}"
-            )
+    await call.message.edit_reply_markup(reply_markup=None)
+    await call.answer(admin_result)
 
     try:
-        await call.message.edit_text(
-            call.message.text + f"\n\n<b>{status_text}</b>",
-            reply_markup=None
+        await bot.send_message(
+            uid,
+            f"{result}\n\n{user_money_text(uid)}"
         )
-    except Exception as e:
-        print("Не удалось обновить сообщение администратору:", e)
-
-    try:
-        await bot.send_message(uid, user_text)
-    except Exception as e:
-        print("Не удалось уведомить пользователя:", e)
-
-    await call.answer("Готово!")
+    except Exception:
+        await call.message.answer(
+            "Статус выплаты сохранён, но уведомление пользователю не отправлено."
+        )
 
 
-# ============== РУЧНОЕ НАЧИСЛЕНИЕ ==============
+# ================= КОМАНДЫ АДМИНИСТРАТОРА =================
 
 @dp.message(Command("addmoney"))
 async def admin_add_money(message: Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("Нет доступа.")
+    if not admin_only(message.from_user.id):
         return
 
     parts = (message.text or "").split()
 
     if len(parts) != 3:
         await message.answer(
-            "Используй:\n"
-            "<code>/addmoney ID СУММА</code>\n\n"
-            "Пример:\n"
-            "<code>/addmoney 123456789 10</code>"
+            "Использование:\n"
+            "<code>/addmoney USER_ID SUM</code>\n\n"
+            "Пример: <code>/addmoney 123456789 10</code>"
         )
         return
 
@@ -1168,11 +1510,11 @@ async def admin_add_money(message: Message):
         uid = int(parts[1])
         amount = Decimal(parts[2].replace(",", "."))
     except (ValueError, InvalidOperation):
-        await message.answer("Неверный ID или сумма.")
+        await message.answer("❌ Проверь ID и сумму.")
         return
 
     if not amount.is_finite() or amount <= 0:
-        await message.answer("Сумма должна быть больше нуля.")
+        await message.answer("❌ Сумма должна быть больше нуля.")
         return
 
     new_balance = add_money(
@@ -1182,84 +1524,137 @@ async def admin_add_money(message: Message):
     )
 
     if new_balance is None:
-        await message.answer(
-            "Пользователь не найден. Он должен хотя бы раз запустить бота."
-        )
+        await message.answer("❌ Пользователь не найден.")
         return
 
     await message.answer(
-        f"✅ Начислено: {fmt(amount)}\n"
+        "✅ Деньги начислены.\n\n"
         f"Пользователь: <code>{uid}</code>\n"
-        f"Новый баланс: {fmt(new_balance)}"
+        f"Начислено: {money(amount)}\n"
+        f"Новый баланс: {money(new_balance)}"
     )
 
     try:
         await bot.send_message(
             uid,
-            "💰 Администратор начислил тебе деньги!\n\n"
-            f"Начислено: {fmt(amount)}\n"
+            "💰 <b>Тебе начислены средства!</b>\n\n"
+            f"Начислено: {money(amount)}\n\n"
             f"{user_money_text(uid)}"
         )
-    except Exception as e:
-        print("Ошибка уведомления пользователя:", e)
+    except Exception:
+        await message.answer(
+            "Не удалось отправить уведомление пользователю."
+        )
 
 
-# ============== ОТМЕНА ДЕЙСТВИЙ ==============
+@dp.message(Command("balance"))
+async def balance_command(message: Message):
+    uid = message.from_user.id
+
+    if admin_only(uid):
+        parts = (message.text or "").split()
+
+        if len(parts) == 2:
+            try:
+                target = int(parts[1])
+            except ValueError:
+                await message.answer("Неверный ID пользователя.")
+                return
+        else:
+            target = uid
+    else:
+        target = uid
+
+    user = get_user(target)
+
+    if not user:
+        await message.answer("Пользователь не найден.")
+        return
+
+    stats = application_stats(target)
+
+    await message.answer(
+        "💰 <b>ИНФОРМАЦИЯ О БАЛАНСЕ</b>\n\n"
+        f"ID: <code>{target}</code>\n"
+        f"{user_money_text(target)}\n\n"
+        f"Всего заявок: {stats['total']}\n"
+        f"На рассмотрении: {stats['reviewing']}\n"
+        f"Ждут проверки: {stats['pending']}\n"
+        f"Отклонено: {stats['rejected']}\n"
+        f"Оплачено: {stats['approved']}"
+    )
+
+
+@dp.message(Command("ref"))
+async def ref_command(message: Message):
+    register_user(message.from_user)
+
+    try:
+        text = await referral_text(message.from_user.id)
+    except Exception:
+        await message.answer(
+            "Не удалось создать ссылку. Проверь права бота в группе."
+        )
+        return
+
+    await message.answer(text)
+
+
+# ================= ОТМЕНА ДЕЙСТВИЯ =================
 
 @dp.message(Command("cancel"))
 async def cancel_command(message: Message, state: FSMContext):
     data = await state.get_data()
 
-    # Если администратор отменил проверку,
-    # возвращаем заявку в очередь ожидания.
-    if message.from_user.id == ADMIN_ID and data.get("app_id"):
-        app_id = data["app_id"]
-
+    if admin_only(message.from_user.id) and data.get("app_id"):
         with db() as con:
             con.execute("""
                 UPDATE applications
-                SET status='pending'
-                WHERE id=? AND status='reviewing'
-            """, (app_id,))
+                SET status = 'pending'
+                WHERE id = ? AND status = 'reviewing'
+            """, (data["app_id"],))
 
     await state.clear()
-    await message.answer("Действие отменено.")
+
+    await message.answer(
+        "Действие отменено.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🏠 Главное меню",
+                    callback_data="menu_home"
+                )
+            ]
+        ])
+    )
 
 
-# ============== КОМАНДЫ БОТА ==============
+# ================= ЗАПУСК БОТА =================
 
 async def main():
+    if not TOKEN:
+        raise RuntimeError(
+            "Не задан BOT_TOKEN. Добавь токен бота в переменные Railway."
+        )
+
     init_db()
 
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
-        BotCommand(command="submit", description="Подать заявку"),
         BotCommand(command="balance", description="Мой баланс"),
         BotCommand(command="ref", description="Реферальная ссылка"),
-        BotCommand(command="withdraw", description="Вывести деньги"),
+        BotCommand(command="withdraw", description="Вывод средств"),
         BotCommand(command="cancel", description="Отменить действие"),
-        BotCommand(command="addmoney", description="Начисление (админ)")
     ])
 
-    print("Lollypop VPN запущен!")
+    print("Lollypop VPN bot started")
 
     await dp.start_polling(
         bot,
-        allowed_updates=[
-            "message",
-            "callback_query",
-            "chat_member"
-        ]
+        allowed_updates=dp.resolve_used_update_types()
     )
 
 
-# ============== ЗАПУСК ==============
-
 if __name__ == "__main__":
-    if not TOKEN:
-        raise RuntimeError(
-            "Не задан BOT_TOKEN в переменных окружения Railway!"
-        )
-
     asyncio.run(main())
     
