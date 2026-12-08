@@ -197,7 +197,18 @@ def add_transaction(uid, amount, description):
 
     return new_balance
 
-    add_transaction(uid, amount, description)
+
+async def notify_user(uid, text):
+    try:
+        await bot.send_message(uid, text)
+        print(f"УВЕДОМЛЕНИЕ ОТПРАВЛЕНО: {uid}")
+        return True
+    except Exception as e:
+        print(
+            f"ОШИБКА УВЕДОМЛЕНИЯ {uid}: "
+            f"{type(e).__name__}: {e}"
+        )
+        return False
 
 async def notify_user(uid, text):
     try:
