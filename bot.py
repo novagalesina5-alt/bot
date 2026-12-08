@@ -429,7 +429,6 @@ class AdminState(StatesGroup):
     amount = State()
     broadcast = State()
 
-
 # ================= ГЛАВНОЕ МЕНЮ =================
 
 def main_text(user_id):
@@ -884,8 +883,7 @@ async def withdraw_payment(
         )
     except Exception:
         pass
-
-
+        
 # ================= АДМИНИСТРАЦИЯ =================
 
 @dp.callback_query(F.data == "admin")
@@ -1723,5 +1721,89 @@ async def command_addmoney(message: Message):
         "SELECT user_id FROM users WHERE user_id = ?",
         (uid,)
     )
-    exists = cur.fetcho
-        
+    exists = cur.fetchone()
+    conn.close()
+
+    if not exists:
+        await message.answer("❌ Пользователь не найден.")
+        return
+
+    add_balance(uid, amount, "Пополнение администратором")
+
+    await message.answer(
+        f"✅ Добавлено {money(amount)}.\n"
+        f"Новый баланс: {money(balance(uid))}"
+    )
+
+    try:
+        await bot.send_message(
+            uid,
+            f"💰 Твой баланс пополнен на {money(amount)}."
+        )
+        except Exception:
+        pass
+
+
+@dp.message(Command("takemoney"))
+async def command_takemoney(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    args = message.text.split()
+
+    if len(args) != 3:
+        await message.answer(
+            "Использование:\n/takemoney USER_ID AMOUNT"
+        )
+        return
+
+    try:
+        uid = int(args[1])
+        amount = Decimal(args[2])
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError
+    except (ValueError, InvalidOperation):
+        await message.answer("❌ Проверь ID и сумму.")
+        return
+
+    if not subtract_balance(
+        uid,
+        amount,
+        "Списание администратором"
+    ):
+        await message.answer(
+            "❌ Пользователь не найден или недостаточно средств."
+        )
+        return
+
+    await message.answer(
+        f"✅ Списано {money(amount)}.\n"
+        f"Новый баланс: {money(balance(uid))}"
+    )
+
+    try:
+        await bot.send_message(
+            uid,
+            f"💰 С баланса списано {money(amount)}."
+        )
+    except Exception:
+        pass
+
+
+# ================= ЗАПУСК БОТА =================
+
+async def main():
+    if TOKEN == "YOUR_BOT_TOKEN":
+        raise RuntimeError(
+            "Вставь новый токен бота в переменную TOKEN."
+        )
+
+    init_db()
+
+    print("Lollypop VPN запущен!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    
