@@ -183,7 +183,6 @@ def add_transaction(uid, amount, description):
     
     
     def add_balance(uid, amount, description):
-    def add_balance(uid, amount, description):
     amount = Decimal(str(amount))
     get_user(uid)
     new_balance = balance(uid) + amount
