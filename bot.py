@@ -180,7 +180,8 @@ def add_transaction(uid, amount, description):
     db.commit()
 
 
-def add_balance(uid, amount, description):
+    
+    def add_balance(uid, amount, description):
     amount = Decimal(str(amount))
     get_user(uid)
 
@@ -190,17 +191,24 @@ def add_balance(uid, amount, description):
         "UPDATE users SET balance=? WHERE tg_id=?",
         (str(new_balance), uid)
     )
-    db.commit()
 
     add_transaction(uid, amount, description)
+    db.commit()
 
+    return new_balance
+
+    add_transaction(uid, amount, description)
 
 async def notify_user(uid, text):
     try:
         await bot.send_message(uid, text)
+        print(f"УВЕДОМЛЕНИЕ ОТПРАВЛЕНО: {uid}")
         return True
     except Exception as e:
-        print("Ошибка уведомления:", repr(e))
+        print(
+            f"ОШИБКА УВЕДОМЛЕНИЯ {uid}: "
+            f"{type(e).__name__}: {e}"
+        )
         return False
 
 
@@ -211,7 +219,10 @@ async def notify_admins(text, keyboard=None):
                 admin, text, reply_markup=keyboard
             )
         except Exception as e:
-            print("Ошибка админу:", repr(e))
+            print(
+                f"ОШИБКА ОТПРАВКИ АДМИНУ {admin}: "
+                f"{type(e).__name__}: {e}"
+            )
 
 
 def is_admin(uid):
@@ -867,6 +878,7 @@ async def final_check_start(call: CallbackQuery, state: FSMContext):
     await call.answer()
 
 
+
 @dp.message(FinalCheck.views)
 async def final_check_views(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -878,17 +890,14 @@ async def final_check_views(message: Message, state: FSMContext):
         if views < 0:
             raise ValueError
     except (ValueError, AttributeError):
-        await message.answer(
-            "Введи целое неотрицательное число."
-        )
+        await message.answer("Введи целое неотрицательное число.")
         return
 
     data = await state.get_data()
-    video_id = data["check_video_id"]
+    video_id = data.get("check_video_id")
 
     video = db.execute(
-        """SELECT user_id, rate, status
-        FROM videos WHERE id=?""",
+        "SELECT user_id, rate, status FROM videos WHERE id=?",
         (video_id,)
     ).fetchone()
 
@@ -897,38 +906,74 @@ async def final_check_views(message: Message, state: FSMContext):
         await state.clear()
         return
 
+    uid = video["user_id"]
+
     amount = (
         Decimal(video["rate"]) * Decimal(views) / Decimal(10000)
     ).quantize(Decimal("0.01"))
 
-    cursor = db.execute(
-        """UPDATE videos
-        SET status='paid', views=?, reward=?
-        WHERE id=? AND status='waiting'""",
-        (views, str(amount), video_id)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+
+        cursor = db.execute(
+            """UPDATE videos
+            SET status='paid', views=?, reward=?
+            WHERE id=? AND status='waiting'""",
+            (views, str(amount), video_id)
+        )
+
+        if cursor.rowcount != 1:
+            db.rollback()
+            await message.answer("Заявка уже обработана.")
+            await state.clear()
+            return
+
+        new_balance = balance(uid) + amount
+
+        db.execute(
+            "UPDATE users SET balance=? WHERE tg_id=?",
+            (str(new_balance), uid)
+        )
+
+        add_transaction(
+            uid, amount, f"Оплата за ролик №{video_id}"
+        )
+
+        db.commit()
+
+    except Exception as e:
+        db.rollback()
+        print("ОШИБКА НАЧИСЛЕНИЯ:", repr(e))
+        await message.answer(
+            f"❌ Ошибка начисления: {type(e).__name__}: {e}"
+        )
+        await state.clear()
+        return
+
+    delivered = await notify_user(
+        uid,
+        f"🎉 Проверка ролика №{video_id} завершена!\n\n"
+        f"Просмотры: {views:,}\n"
+        f"Начислено: {money(amount)}\n"
+        f"Твой новый баланс: {money(new_balance)}"
     )
-    db.commit()
 
-    if cursor.rowcount:
-        add_balance(
-            video["user_id"],
-            amount,
-            f"Оплата за ролик №{video_id}"
-        )
-
-        await notify_user(
-            video["user_id"],
-            f"🎉 Проверка ролика №{video_id} завершена!\n\n"
-            f"Просмотры: {views:,}\n"
-            f"Начислено: {money(amount)}"
-        )
-
+    if delivered:
         await message.answer(
             f"✅ Ролик №{video_id} оплачен.\n"
-            f"Начислено: {money(amount)}"
+            f"Начислено: {money(amount)}\n"
+            f"Баланс: {money(new_balance)}\n"
+            "Уведомление отправлено."
+        )
+    else:
+        await message.answer(
+            f"⚠️ Деньги начислены: {money(amount)}\n"
+            f"Баланс: {money(new_balance)}\n"
+            "Сообщение не доставлено. Проверь логи Railway."
         )
 
     await state.clear()
+    
     
         
 # ================= ЗАКРЫТИЕ БЕЗ ОПЛАТЫ =================
