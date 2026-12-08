@@ -1740,7 +1740,7 @@ async def command_addmoney(message: Message):
             uid,
             f"💰 Твой баланс пополнен на {money(amount)}."
         )
-        except Exception:
+    except Exception:
         pass
 
 
