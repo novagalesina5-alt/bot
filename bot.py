@@ -218,6 +218,49 @@ def back_menu():
 
 
 def admin_keyboard():
+    async def show_main_menu(user_id, message):
+    user = get_user(user_id)
+
+    with db() as con:
+        total = con.execute(
+            "SELECT COUNT(*) FROM videos WHERE user_id=?",
+            (user_id,)
+        ).fetchone()[0]
+
+        pending = con.execute(
+            "SELECT COUNT(*) FROM videos WHERE user_id=? AND status='pending'",
+            (user_id,)
+        ).fetchone()[0]
+
+        approved = con.execute(
+            "SELECT COUNT(*) FROM videos WHERE user_id=? AND status='approved'",
+            (user_id,)
+        ).fetchone()[0]
+
+        rejected = con.execute(
+            "SELECT COUNT(*) FROM videos WHERE user_id=? AND status='rejected'",
+            (user_id,)
+        ).fetchone()[0]
+
+        referrals = con.execute(
+            "SELECT COUNT(*) FROM referrals WHERE referrer_id=? AND active=1",
+            (user_id,)
+        ).fetchone()[0]
+
+    text = (
+        "🐣 <b>Добро пожаловать в lollypopvpn!</b>\n\n"
+        "💰 Баланс: <b>" + money(user["balance"]) + " $</b>\n"
+        "💸 Выплачено: <b>" + money(user["paid"]) + " $</b>\n\n"
+        "📊 <b>Твоя статистика:</b>\n"
+        f"📥 Всего заявок: <b>{total}</b>\n"
+        f"⏳ На проверке: <b>{pending}</b>\n"
+        f"✅ Одобрено: <b>{approved}</b>\n"
+        f"❌ Отклонено: <b>{rejected}</b>\n"
+        f"👥 Рефералов: <b>{referrals}</b>\n\n"
+        "👇 <b>Выбери нужный раздел:</b>"
+    )
+
+    await message.answer(text, reply_markup=main_keyboard())
     return inline([
         [
             InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats"),
@@ -286,6 +329,9 @@ def valid_views(value):
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     ensure_user(message.from_user)
+    await show_main_menu(message.from_user.id, message)
+    await state.clear()
+    ensure_user(message.from_user)
 
     # Обработка приглашения по ссылке бота: /start ref123
     args = message.text.split(maxsplit=1)
@@ -308,9 +354,9 @@ async def cmd_start(message: Message, state: FSMContext):
             pass
 
     await message.answer(
-        "🎬 <b>Добро пожаловать!</b>\n\n"
-        "Здесь ты можешь отправлять видео на проверку "
-        "и получать вознаграждение.",
+        "🐣 <b>Добро пожаловать в lollypopvpn !</b>\n\n"
+        "Здесь ты можешь отправлять видео на проверку. "
+        "и получать деньги за рефералы",
         reply_markup=main_keyboard()
     )
 
