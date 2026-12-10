@@ -2013,7 +2013,7 @@ async def add_balance_command(message: Message):
         )
         return
 
-try:
+    try:
         user_id = int(parts[1])
         amount = money(parts[2])
     except (ValueError, InvalidOperation):
@@ -2148,7 +2148,7 @@ async def main():
             print("WARNING: Bot is not an administrator of the channel!")
         else:
             print("Channel administrator status: OK")
-            except Exception as error:
+    except Exception as error:
         print(f"Channel check error: {error}")
 
     await dp.start_polling(
