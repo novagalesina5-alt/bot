@@ -217,8 +217,7 @@ def back_menu():
     ])
 
 
-def admin_keyboard():
-    async def show_main_menu(user_id, message):
+async def show_main_menu(user_id, message):
     user = get_user(user_id)
 
     with db() as con:
@@ -261,6 +260,9 @@ def admin_keyboard():
     )
 
     await message.answer(text, reply_markup=main_keyboard())
+
+
+def admin_keyboard():
     return inline([
         [
             InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats"),
@@ -329,9 +331,6 @@ def valid_views(value):
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     ensure_user(message.from_user)
-    await show_main_menu(message.from_user.id, message)
-    await state.clear()
-    ensure_user(message.from_user)
 
     # Обработка приглашения по ссылке бота: /start ref123
     args = message.text.split(maxsplit=1)
@@ -353,12 +352,7 @@ async def cmd_start(message: Message, state: FSMContext):
         except ValueError:
             pass
 
-    await message.answer(
-        "🐣 <b>Добро пожаловать в lollypopvpn !</b>\n\n"
-        "Здесь ты можешь отправлять видео на проверку. "
-        "и получать деньги за рефералы",
-        reply_markup=main_keyboard()
-    )
+    await show_main_menu(message.from_user.id, message)
 
 
 @router.message(Command("menu"))
