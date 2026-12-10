@@ -422,7 +422,7 @@ async def cb_submit(call: CallbackQuery, state: FSMContext):
                 callback_data="cat_clips"
             )],
             [InlineKeyboardButton(
-                text="❌ Отмена",
+                text="🔙 Отмена",
                 callback_data="cancel_form"
             )]
         ])
