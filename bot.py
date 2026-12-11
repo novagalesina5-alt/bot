@@ -1485,17 +1485,17 @@ async def review_application(
 
     app_id = int(callback.data.replace("review_", ""))
 
-    
-conn = db()
-cur = conn.cursor()
+        
+    conn = db()
+    cur = conn.cursor()
 
-cur.execute(
-    "SELECT * FROM applications WHERE id = ?",
-    (app_id,)
-)
+    cur.execute(
+        "SELECT * FROM applications WHERE id = ?",
+        (app_id,)
+    )
 
-application = cur.fetchone()
-conn.close()
+    application = cur.fetchone()
+    conn.close()
 
 
     if not application or application["status"] != "pending":
