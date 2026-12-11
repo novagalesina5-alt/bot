@@ -152,7 +152,7 @@ def init_db():
     )
     """)
 
-        columns = {
+    columns = {
         row["name"]
         for row in cur.execute("PRAGMA table_info(applications)").fetchall()
     }
