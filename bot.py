@@ -40,7 +40,7 @@ DB_PATH = os.getenv("DB_PATH", "bot.db")
 BOT_USERNAME = "lollypopvpnbot"
 GROUP_USERNAME = "lollypopvpn"
 
-MIN_WITHDRAW = Decimal("5.00")
+MIN_WITHDRAW = Decimal("30.00")
 REF_REWARD = Decimal("1.00")
 
 RATE_VIEWS = 10000
@@ -151,6 +151,16 @@ def init_db():
         created_at TEXT
     )
     """)
+
+        columns = {
+        row["name"]
+        for row in cur.execute("PRAGMA table_info(applications)").fetchall()
+    }
+
+    if "screenshot_id" not in columns:
+        cur.execute(
+            "ALTER TABLE applications ADD COLUMN screenshot_id TEXT"
+        )
 
     conn.commit()
     conn.close()
@@ -465,6 +475,8 @@ def is_admin(user_id):
 class ApplicationState(StatesGroup):
     category = State()
     link = State()
+    screenshot = State()
+    views = State()
 
 
 class WithdrawState(StatesGroup):
@@ -1082,40 +1094,103 @@ def duplicate_application(link):
     return result is not None
 
 
+
 # ==========================================
-# 📥 ПОЛУЧЕНИЕ ССЫЛКИ И СОЗДАНИЕ ЗАЯВКИ
+# 🔗 ПОЛУЧЕНИЕ ССЫЛКИ
 # ==========================================
 
 @dp.message(ApplicationState.link)
-async def receive_video_link(
-    message: Message,
-    state: FSMContext
-):
+async def receive_video_link(message: Message, state: FSMContext):
     link = message.text.strip() if message.text else ""
 
     if not valid_video_link(link):
         await message.answer(
-            "❌ <b>Некорректная ссылка!</b>\n\n"
-            "Отправь полную ссылку на опубликованное видео.\n"
-            "Например: <code>https://www.youtube.com/...</code>"
+            "❌ Некорректная ссылка!\n\n"
+            "Отправь полную ссылку на опубликованное видео."
         )
         return
 
     if duplicate_application(link):
         await message.answer(
-            "⚠️ <b>Это видео уже отправляли!</b>\n\n"
-            "Одна ссылка может быть отправлена только один раз."
+            "⚠️ Это видео уже отправляли!"
         )
         return
 
-    data = await state.get_data()
-    category = data.get("category")
+    await state.update_data(link=link)
+    await state.set_state(ApplicationState.screenshot)
 
-    if category not in RATES:
-        await state.clear()
+    await message.answer(
+        "✅ Ссылка принята!\n\n"
+        "📸 Теперь отправь СКРИНШОТ статистики "
+        "этого видео.\n\n"
+        "На скриншоте должны быть видны просмотры."
+    )
 
+
+# ==========================================
+# 📸 ПОЛУЧЕНИЕ СКРИНШОТА
+# ==========================================
+
+@dp.message(ApplicationState.screenshot)
+async def receive_screenshot(message: Message, state: FSMContext):
+
+    if not message.photo:
         await message.answer(
-            "❌ Ошибка категории. Начни заявку заново.",
+            "❌ Нужно отправить именно фотографию "
+            "со статистикой видео."
+        )
+        return
+
+    screenshot_id = message.photo[-1].file_id
+
+    await state.update_data(screenshot_id=screenshot_id)
+    await state.set_state(ApplicationState.views)
+
+    await message.answer(
+        "✅ Скриншот получен!\n\n"
+        "📊 Теперь напиши количество просмотров "
+        "на видео.\n\n"
+        "Например: 25000\n\n"
+        "Минимум: 10 000 просмотров."
+    )
+
+
+# ==========================================
+# 📊 ПОЛУЧЕНИЕ КОЛИЧЕСТВА ПРОСМОТРОВ
+# ==========================================
+
+@dp.message(ApplicationState.views)
+async def receive_views(message: Message, state: FSMContext):
+
+    try:
+        views = int(message.text.strip().replace(" ", ""))
+    except (ValueError, AttributeError):
+        await message.answer(
+            "❌ Отправь количество просмотров числом.\n"
+            "Например: 25000"
+        )
+        return
+
+    if views < 10000:
+        await message.answer(
+            "⚠️ Минимум для подачи заявки — 10 000 просмотров."
+        )
+        return
+
+    if views > 1000000000:
+        await message.answer("❌ Слишком большое количество просмотров.")
+        return
+
+    data = await state.get_data()
+
+    category = data.get("category")
+    link = data.get("link")
+    screenshot_id = data.get("screenshot_id")
+
+    if category not in RATES or not link or not screenshot_id:
+        await state.clear()
+        await message.answer(
+            "❌ Ошибка данных. Начни заявку заново.",
             reply_markup=main_menu()
         )
         return
@@ -1127,6 +1202,8 @@ async def receive_video_link(
         message.from_user.username,
         message.from_user.first_name
     )
+
+    amount = calculate_payment(category, views)
 
     conn = db()
     cur = conn.cursor()
@@ -1140,14 +1217,18 @@ async def receive_video_link(
         status,
         amount,
         comment,
-        created_at
+        created_at,
+        screenshot_id
     )
-    VALUES (?, ?, 0, ?, 'pending', '0.00', '', ?)
+    VALUES (?, ?, ?, ?, 'pending', ?, '', ?, ?)
     """, (
         user_id,
         category,
+        views,
         link,
-        datetime.now(timezone.utc).isoformat()
+        str(amount),
+        datetime.now(timezone.utc).isoformat(),
+        screenshot_id
     ))
 
     application_id = cur.lastrowid
@@ -1157,34 +1238,30 @@ async def receive_video_link(
 
     await state.clear()
 
-    await send_sticker(
-        message.chat.id,
-        "application"
-    )
+    await send_sticker(message.chat.id, "application")
 
     await message.answer(
-        "🎉 <b>ЗАЯВКА УСПЕШНО ОТПРАВЛЕНА!</b>\n\n"
-        f"🆔 Номер заявки: <code>#{application_id}</code>\n"
+        "🎉 <b>ЗАЯВКА ОТПРАВЛЕНА!</b>\n\n"
+        f"🆔 Номер: <code>#{application_id}</code>\n"
         f"📂 Категория: <b>{CATEGORY_NAMES[category]}</b>\n"
         f"🔗 Ссылка: {html.escape(link)}\n"
-        "📊 Просмотры: будут проверены администратором.\n"
-        "⏳ Статус: <b>На рассмотрении</b>\n\n"
-        "📬 Когда администратор проверит заявку, "
-        "ты получишь уведомление.\n\n"
-        "Спасибо за участие в LOLLYPOP VPN! 🐣",
+        f"📊 Просмотры: <b>{views:,}</b>\n"
+        f"💰 Предварительная выплата: <b>{money(amount)}</b>\n\n"
+        "⏳ Заявка отправлена администратору.\n"
+        "После проверки ты получишь уведомление.",
         reply_markup=main_menu()
     )
 
-    # Уведомление администраторам
     admin_text = (
         "📥 <b>НОВАЯ ЗАЯВКА!</b>\n\n"
         f"🆔 Номер: <code>#{application_id}</code>\n"
         f"👤 Пользователь: {html.escape(message.from_user.full_name)}\n"
         f"🆔 Telegram ID: <code>{user_id}</code>\n"
         f"📂 Категория: <b>{CATEGORY_NAMES[category]}</b>\n"
-        f"🔗 Видео: {html.escape(link)}\n\n"
-        "📊 Просмотры пока не указаны.\n"
-        "⏳ Статус: ожидает проверки."
+        f"🔗 Видео: {html.escape(link)}\n"
+        f"📊 Просмотры от пользователя: <b>{views:,}</b>\n"
+        f"💰 Предварительная сумма: <b>{money(amount)}</b>\n\n"
+        "📸 Скриншот статистики прикреплён выше."
     )
 
     admin_keyboard = InlineKeyboardMarkup(
@@ -1206,9 +1283,10 @@ async def receive_video_link(
 
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(
-                admin_id,
-                admin_text,
+            await bot.send_photo(
+                chat_id=admin_id,
+                photo=screenshot_id,
+                caption=admin_text,
                 reply_markup=admin_keyboard
             )
         except Exception as error:
@@ -1217,6 +1295,10 @@ async def receive_video_link(
                 admin_id,
                 error
             )
+            
+
+
+    
 
 
 # ==========================================
@@ -1391,65 +1473,60 @@ def final_review_keyboard(app_id):
 # 🔎 АДМИН НАЖИМАЕТ «ПРОВЕРИТЬ ЗАЯВКУ»
 # ==========================================
 
+
 @dp.callback_query(F.data.startswith("review_"))
 async def review_application(
     callback: CallbackQuery,
     state: FSMContext
 ):
     if not is_admin(callback.from_user.id):
-        await callback.answer(
-            "⛔ У тебя нет доступа!",
-            show_alert=True
-        )
+        await callback.answer("⛔ Нет доступа!", show_alert=True)
         return
 
     app_id = int(callback.data.replace("review_", ""))
 
-    conn = db()
-    cur = conn.cursor()
+    application = get_application(app_id)
 
-    cur.execute(
-        "SELECT * FROM applications WHERE id = ?",
-        (app_id,)
-    )
-
-    application = cur.fetchone()
-    conn.close()
-
-    if not application:
+    if not application or application["status"] != "pending":
         await callback.answer(
-            "Заявка не найдена.",
+            "Заявка уже обработана или не найдена.",
             show_alert=True
         )
         return
 
-    if application["status"] != "pending":
-        await callback.answer(
-            "Эта заявка уже обработана.",
-            show_alert=True
-        )
-        return
+    views = int(application["views"])
+    category = application["category"]
+    amount = calculate_payment(category, views)
 
     await state.clear()
+
     await state.update_data(
         app_id=app_id,
+        views=views,
+        calculated_amount=str(amount),
         action="approve"
     )
-    await state.set_state(AdminState.views)
 
     await callback.message.answer(
         "🔎 <b>ПРОВЕРКА ЗАЯВКИ</b>\n\n"
         f"🆔 Заявка: <b>#{app_id}</b>\n"
         f"👤 Пользователь: <code>{application['user_id']}</code>\n"
-        f"📂 Категория: <b>{CATEGORY_NAMES[application['category']]}</b>\n"
-        f"🔗 Видео: {html.escape(application['link'])}\n\n"
-        "📊 <b>Введи фактическое количество просмотров.</b>\n\n"
-        "Например: <code>25000</code>\n\n"
-        "Минимум для расчёта: 10 000 просмотров."
+        f"📂 Категория: <b>{CATEGORY_NAMES[category]}</b>\n"
+        f"🔗 Видео: {html.escape(application['link'])}\n"
+        f"📊 Просмотры от пользователя: <b>{views:,}</b>\n\n"
+        f"💰 Автоматический расчёт: <b>{money(amount)}</b>\n\n"
+        "📸 Проверь скриншот статистики в сообщении с заявкой.\n\n"
+        "Подтверди сумму или измени её.",
+        reply_markup=admin_review_keyboard(app_id)
     )
 
     await callback.answer()
+    
 
+    
+
+    
+    
 
 # ==========================================
 # 📊 АДМИН ВВОДИТ ПРОСМОТРЫ
